@@ -1,0 +1,7 @@
+aries-open-driver
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+
+Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver), Copyright (c) 2019- Mobilint Inc., GPL kernel module.
+
+Licensed under the GNU General Public License, version 2 only (GPL-2.0-only).
+See LICENSE and ORIGINS.md for details.

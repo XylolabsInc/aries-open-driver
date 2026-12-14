@@ -1,0 +1,2 @@
+# Mobilint ARIES / MLA100 character device permissions
+SUBSYSTEM=="aries", KERNEL=="aries[0-9]*", MODE="0660", GROUP="render", TAG+="uaccess"
