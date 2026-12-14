@@ -1,0 +1,14 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+Copyright (C) 1989, 1991 Free Software Foundation, Inc.
+51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA
+
+Everyone is permitted to copy and distribute verbatim copies
+of this license document, but changing it is not allowed.
+
+This Linux kernel driver (aries_open) is licensed under the terms of the
+GNU General Public License version 2 only (SPDX-License-Identifier: GPL-2.0-only).
+See https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt for the full text.
+
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
