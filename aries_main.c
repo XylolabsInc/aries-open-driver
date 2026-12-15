@@ -64,10 +64,17 @@ static void aries_device_release(struct device *dev)
 	struct pci_dev *pdev = adev->pdev;
 	int minor = adev->index;
 
-	aries_dma_drain_graveyard(adev);
+	if (!atomic_read(&adev->dma_quarantined) || adev->dma_reset_verified) {
+		aries_dma_drain_graveyard(adev);
+	} else {
+		dev_err(&pdev->dev,
+			"skipping DMA graveyard drain without verified PCI function reset; intentionally leaking quarantined mappings\n");
+	}
+	aries_pci_revoke_mmaps(adev);
 	aries_cdev_destroy_state(adev);
 	aries_mm_destroy(adev);
 	aries_core_destroy(adev);
+	mutex_destroy(&adev->mmap_list_lock);
 	mutex_destroy(&adev->graveyard_lock);
 	mutex_destroy(&adev->dev_lock);
 	if (minor >= 0)
@@ -99,7 +106,10 @@ static int aries_open_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	adev->index = minor;
 	atomic_set(&adev->removing, 0);
 	atomic_set(&adev->active_fds, 0);
+	atomic_set(&adev->active_mmaps, 0);
 	mutex_init(&adev->dev_lock);
+	mutex_init(&adev->mmap_list_lock);
+	INIT_LIST_HEAD(&adev->mmap_inodes);
 	init_rwsem(&adev->io_sem);
 
 	device_initialize(&adev->dev);
@@ -147,7 +157,6 @@ err_put:
 static void aries_open_remove(struct pci_dev *pdev)
 {
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
-	struct address_space *mapping;
 
 	if (!adev)
 		return;
@@ -158,9 +167,11 @@ static void aries_open_remove(struct pci_dev *pdev)
 	aries_dma_wake_all(adev);
 
 	down_write(&adev->io_sem);
-	mapping = READ_ONCE(adev->mmap_mapping);
-	if (mapping)
-		unmap_mapping_range(mapping, 0, 0, 1);
+	aries_pci_revoke_mmaps(adev);
+
+	/* Serialize with any concurrent vm_ops->close before unmapping BARs */
+	mutex_lock(&adev->dev_lock);
+	mutex_unlock(&adev->dev_lock);
 
 	aries_hwmon_and_sysfs_cleanup(adev);
 	aries_cdev_unregister(adev);
@@ -196,6 +207,11 @@ static pci_ers_result_t aries_err_detected(struct pci_dev *pdev, pci_channel_sta
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
 
 	dev_warn(&pdev->dev, "PCIe channel error detected (state=%d)\n", state);
+
+	/* Disable bus mastering BEFORE waking DMA waiters so no in-flight DMA hits unpinned pages */
+	if (adev && adev->pci_enabled)
+		pci_clear_master(pdev);
+
 	if (adev) {
 		atomic_set(&adev->removing, 1);
 		aries_core_wake_all(adev);
@@ -205,7 +221,6 @@ static pci_ers_result_t aries_err_detected(struct pci_dev *pdev, pci_channel_sta
 		return PCI_ERS_RESULT_DISCONNECT;
 
 	if (adev && adev->pci_enabled) {
-		pci_clear_master(pdev);
 		pci_disable_device(pdev);
 		adev->pci_enabled = false;
 	}
@@ -248,7 +263,8 @@ static int aries_pm_prepare(struct device *dev)
 {
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
 
-	if (adev && atomic_read(&adev->active_fds) != 0)
+	if (adev && (atomic_read(&adev->active_fds) != 0 ||
+		     atomic_read(&adev->active_mmaps) != 0))
 		return -EBUSY;
 	return 0;
 }
@@ -274,7 +290,8 @@ static int aries_pm_resume(struct device *dev)
 		return 0;
 	aries_pci_hw_resume(adev);
 	mutex_lock(&adev->dev_lock);
-	aries_hw_set_active(adev, atomic_read(&adev->active_fds) != 0);
+	aries_hw_set_active(adev, atomic_read(&adev->active_fds) != 0 ||
+				  atomic_read(&adev->active_mmaps) != 0);
 	mutex_unlock(&adev->dev_lock);
 	return 0;
 }

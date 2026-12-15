@@ -10,10 +10,12 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/fs.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/pci.h>
+#include <linux/slab.h>
 #include <linux/uaccess.h>
 
 #include "aries_compat.h"
@@ -910,7 +912,31 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 
 	/* Quiesce any leftover DMA and mask/clear IRQs BEFORE enabling bus mastering */
 	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
-	aries_dma_stop_all(adev);
+	ret = aries_dma_stop_all(adev);
+	if (ret < 0) {
+		dev_warn(&pdev->dev,
+			 "DMA engine did not quiesce on probe (%d); attempting PCI function reset\n",
+			 ret);
+		ret = pci_reset_function(pdev);
+		if (ret < 0) {
+			dev_err(&pdev->dev,
+				"pci_reset_function failed (%d); refusing to enable bus mastering\n",
+				ret);
+			ret = -EIO;
+			goto err_bars;
+		}
+		atomic_set(&adev->dma_dead, 0);
+		atomic_set(&adev->dma_quarantined, 0);
+		aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
+		ret = aries_dma_stop_all(adev);
+		if (ret < 0) {
+			dev_err(&pdev->dev,
+				"DMA engine still active after reset (%d); refusing probe\n",
+				ret);
+			ret = -EIO;
+			goto err_bars;
+		}
+	}
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 
 	pci_set_master(pdev);
@@ -1029,6 +1055,19 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 		adev->irq_vectors = 0;
 	}
 
+	/*
+	 * If any DMA mapping was quarantined because a channel refused to quiesce,
+	 * only allow graveyard release after a confirmed PCI function reset.
+	 */
+	if (atomic_read(&adev->dma_quarantined) && aries_open_pci_online(pdev) &&
+	    !pci_dev_is_disconnected(pdev)) {
+		if (pci_reset_function(pdev) == 0)
+			adev->dma_reset_verified = true;
+		else
+			dev_err(&pdev->dev,
+				"post-quarantine pci_reset_function failed; quarantined mappings will be leaked\n");
+	}
+
 	unmap_and_release_bars(adev);
 
 	if (adev->pci_enabled) {
@@ -1059,14 +1098,97 @@ void aries_pci_hw_resume(struct aries_open_dev *adev)
 	aries_breg_write(adev, mask, ARIES_BREG_IMASK_HOST);
 }
 
-int aries_pci_mmap_bar(struct aries_open_dev *adev, struct vm_area_struct *vma)
+static void aries_vma_open(struct vm_area_struct *vma)
+{
+	struct aries_open_dev *adev = vma->vm_private_data;
+
+	if (!adev)
+		return;
+	atomic_inc(&adev->active_mmaps);
+	aries_dev_get(adev);
+}
+
+static void aries_vma_close(struct vm_area_struct *vma)
+{
+	struct aries_open_dev *adev = vma->vm_private_data;
+
+	if (!adev)
+		return;
+	if (atomic_dec_return(&adev->active_mmaps) == 0) {
+		mutex_lock(&adev->dev_lock);
+		if (atomic_read(&adev->active_fds) == 0 &&
+		    atomic_read(&adev->active_mmaps) == 0 &&
+		    !atomic_read(&adev->removing) &&
+		    aries_open_pci_online(adev->pdev))
+			aries_hw_set_active(adev, false);
+		mutex_unlock(&adev->dev_lock);
+	}
+	aries_dev_put(adev);
+}
+
+static const struct vm_operations_struct aries_mmap_vm_ops = {
+	.open = aries_vma_open,
+	.close = aries_vma_close,
+};
+
+static int record_mmap_inode(struct aries_open_dev *adev, struct inode *inode)
+{
+	struct aries_mmap_inode *entry;
+	struct inode *grabbed;
+
+	mutex_lock(&adev->mmap_list_lock);
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+		mutex_unlock(&adev->mmap_list_lock);
+		return -ENODEV;
+	}
+	list_for_each_entry(entry, &adev->mmap_inodes, node) {
+		if (entry->inode == inode) {
+			mutex_unlock(&adev->mmap_list_lock);
+			return 0;
+		}
+	}
+	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry) {
+		mutex_unlock(&adev->mmap_list_lock);
+		return -ENOMEM;
+	}
+	grabbed = igrab(inode);
+	if (!grabbed) {
+		kfree(entry);
+		mutex_unlock(&adev->mmap_list_lock);
+		return -ENOENT;
+	}
+	entry->inode = grabbed;
+	list_add_tail(&entry->node, &adev->mmap_inodes);
+	mutex_unlock(&adev->mmap_list_lock);
+	return 0;
+}
+
+void aries_pci_revoke_mmaps(struct aries_open_dev *adev)
+{
+	struct aries_mmap_inode *entry, *tmp;
+	LIST_HEAD(local_list);
+
+	mutex_lock(&adev->mmap_list_lock);
+	list_splice_init(&adev->mmap_inodes, &local_list);
+	mutex_unlock(&adev->mmap_list_lock);
+
+	list_for_each_entry_safe(entry, tmp, &local_list, node) {
+		list_del(&entry->node);
+		unmap_mapping_range(entry->inode->i_mapping, 0, 0, 1);
+		iput(entry->inode);
+		kfree(entry);
+	}
+}
+
+int aries_pci_mmap_bar(struct aries_open_dev *adev, struct file *filp, struct vm_area_struct *vma)
 {
 	unsigned long addr = vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long size = vma->vm_end - vma->vm_start;
 	unsigned long end_addr;
 	unsigned long bar_off;
 	resource_size_t bar_len;
-	int bar_idx;
+	int bar_idx, ret;
 	bool use_wc;
 	unsigned long pfn;
 
@@ -1094,11 +1216,28 @@ int aries_pci_mmap_bar(struct aries_open_dev *adev, struct vm_area_struct *vma)
 	if (bar_off + size < bar_off || (resource_size_t)(bar_off + size) > bar_len)
 		return -EINVAL;
 
+	ret = record_mmap_inode(adev, file_inode(filp));
+	if (ret < 0)
+		return ret;
+
 	pfn = (pci_resource_start(adev->pdev, bar_idx) + bar_off) >> PAGE_SHIFT;
 	vma->vm_page_prot = use_wc ? pgprot_writecombine(vma->vm_page_prot) :
 				     pgprot_noncached(vma->vm_page_prot);
 
-	return io_remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
+	ret = io_remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
+	if (ret < 0)
+		return ret;
+
+	if (atomic_read(&adev->removing)) {
+		zap_vma_ptes(vma, vma->vm_start, size);
+		return -ENODEV;
+	}
+
+	vma->vm_private_data = adev;
+	vma->vm_ops = &aries_mmap_vm_ops;
+	atomic_inc(&adev->active_mmaps);
+	aries_dev_get(adev);
+	return 0;
 }
 
 ssize_t aries_pci_bar_rw(struct aries_open_dev *adev, char __user *buf, size_t count,

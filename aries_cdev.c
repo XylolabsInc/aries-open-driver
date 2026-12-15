@@ -61,7 +61,6 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 	}
 
 	aries_dev_get(adev);
-	WRITE_ONCE(adev->mmap_mapping, filp->f_mapping);
 
 	afp->adev = adev;
 	afp->monitor_mode = ((filp->f_flags & O_SYNC) == O_SYNC);
@@ -111,8 +110,9 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 	}
 	afp->proc = proc;
 
-	if (atomic_inc_return(&adev->active_fds) == 1)
-		aries_hw_set_active(adev, true);
+		if (atomic_inc_return(&adev->active_fds) == 1 &&
+		    atomic_read(&adev->active_mmaps) == 0)
+			aries_hw_set_active(adev, true);
 	adev->info.driver.ref_count.active++;
 	mutex_unlock(&adev->dev_lock);
 
@@ -152,7 +152,9 @@ static int aries_cdev_release(struct inode *inode, struct file *filp)
 		aries_dma_free_all_user(afp);
 
 		mutex_lock(&adev->dev_lock);
-		if (atomic_dec_return(&adev->active_fds) == 0 && !atomic_read(&adev->removing))
+		if (atomic_dec_return(&adev->active_fds) == 0 &&
+		    atomic_read(&adev->active_mmaps) == 0 &&
+		    !atomic_read(&adev->removing))
 			aries_hw_set_active(adev, false);
 		if (adev->info.driver.ref_count.active > 0)
 			adev->info.driver.ref_count.active--;
@@ -237,15 +239,12 @@ static int aries_cdev_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	struct aries_open_file *afp = filp->private_data;
 	struct aries_open_dev *adev = afp->adev;
-	int ret;
 
 	if (afp->monitor_mode)
 		return -EACCES;
 
-	down_read(&adev->io_sem);
-	ret = aries_pci_mmap_bar(adev, vma);
-	up_read(&adev->io_sem);
-	return ret;
+	/* Do not take io_sem here (avoids mmap_lock <-> io_sem lock-order inversion) */
+	return aries_pci_mmap_bar(adev, filp, vma);
 }
 
 static long handle_fast_info(struct aries_open_dev *adev, unsigned long arg)
@@ -277,6 +276,7 @@ static long handle_fast_info(struct aries_open_dev *adev, unsigned long arg)
 	mutex_unlock(&adev->dev_lock);
 
 	info.hwmon_registered = adev->hwmon_dev ? 1U : 0U;
+	info.max_dma_bytes = (u32)aries_dma_max_single_bytes();
 
 	if (copy_to_user((void __user *)arg, &info, sizeof(info)))
 		return -EFAULT;

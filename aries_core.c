@@ -714,7 +714,12 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 	}
 	mutex_unlock(&adev->cores.lock);
 
-	deadline = ktime_add_ms(ktime_get(), (s64)req->timeout_ms);
+	if (adev->signal_mode == ARIES_SIG_POLL)
+		deadline = ktime_add_ms(ktime_get(),
+					min_t(s64, (s64)req->timeout_ms,
+					      ARIES_CORE_POLL_WAIT_MAX_MS));
+	else
+		deadline = ktime_add_ms(ktime_get(), (s64)req->timeout_ms);
 
 	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 		if (!req->selection.cores[i])
