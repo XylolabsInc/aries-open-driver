@@ -957,8 +957,11 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 	}
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 
+	/* AER must never restore bus mastering ahead of the channel checks. */
+	ret = pci_save_state(pdev);
+	if (ret)
+		goto err_bars;
 	pci_set_master(pdev);
-	pci_save_state(pdev);
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
 	if (ret < 0) {
@@ -1055,7 +1058,7 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 {
 	struct pci_dev *pdev = adev->pdev;
 
-	if (adev->bar_dma && aries_open_pci_online(pdev)) {
+	if (adev->pci_enabled && adev->bar_dma && aries_open_pci_online(pdev)) {
 		iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
 		iowrite32(ARIES_IMASK_HOST_ACTIVE,
 			  adev->bar_dma + (size_t)ARIES_BREG_ISTATUS_HOST * 4);
@@ -1063,7 +1066,7 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 
 	release_requested_irqs(adev);
 
-	if (adev->bar_dma && aries_open_pci_online(pdev))
+	if (adev->pci_enabled && adev->bar_dma && aries_open_pci_online(pdev))
 		aries_dma_stop_all(adev);
 
 	pci_clear_master(pdev);
@@ -1078,7 +1081,7 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 	 * only allow graveyard release after a confirmed PCI function reset.
 	 */
 	if (atomic_read(&adev->dma_quarantined)) {
-		int ret = reset_dma_locked(adev);
+		int ret = adev->pci_enabled ? reset_dma_locked(adev) : -ENODEV;
 
 		if (!ret) {
 			adev->dma_reset_verified = true;
