@@ -54,6 +54,12 @@ static inline unsigned int aries_open_max_dma_segment(struct pci_dev *pdev)
 	return (unsigned int)min_t(size_t, limit, UINT_MAX);
 }
 
+/* pci_dev_is_disconnected() is private to the PCI core on older kernels. */
+static inline bool aries_pci_disconnected(const struct pci_dev *pdev)
+{
+	return READ_ONCE(pdev->error_state) == pci_channel_io_perm_failure;
+}
+
 static inline bool aries_open_pci_online(struct pci_dev *pdev)
 {
 	if (!pdev)
