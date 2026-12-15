@@ -78,6 +78,7 @@
 #define ARIES_DMA_MAX_XFER_HARD    (1024ULL * 1024ULL * 1024ULL)
 #define ARIES_DMA_MAX_FD_PINNED    (1024ULL * 1024ULL * 1024ULL)
 #define ARIES_DMA_MAX_POLL_US      100000U
+#define ARIES_CORE_POLL_WAIT_MAX_MS 60000LL
 
 /* System monitor / firmware register physical addresses */
 #define ARIES_REG_CLK_GATE_TOP     0x010302014ULL
@@ -322,6 +323,11 @@ struct aries_dma_irq_ctx {
 	u32 bit_mask;
 };
 
+struct aries_mmap_inode {
+	struct inode *inode;
+	struct list_head node;
+};
+
 struct aries_open_dev {
 	struct pci_dev *pdev;
 	struct cdev cdev;
@@ -330,7 +336,9 @@ struct aries_open_dev {
 	struct kobject npu_kobj;
 	struct aries_cluster_sysfs *clusters;
 	struct rw_semaphore io_sem;
-	struct address_space *mmap_mapping;
+	struct mutex mmap_list_lock;
+	struct list_head mmap_inodes;
+	atomic_t active_mmaps;
 
 	void __iomem *bar_dma;
 	void __iomem *bar_reg;
@@ -348,6 +356,8 @@ struct aries_open_dev {
 	u32 imask_saved;
 	atomic_t removing;
 	atomic_t dma_dead;
+	atomic_t dma_quarantined;
+	bool dma_reset_verified;
 
 	struct aries_driver_info info;
 	struct mutex dev_lock;
@@ -430,7 +440,8 @@ int aries_pci_hw_init(struct aries_open_dev *adev);
 void aries_pci_hw_cleanup(struct aries_open_dev *adev);
 void aries_pci_hw_suspend(struct aries_open_dev *adev);
 void aries_pci_hw_resume(struct aries_open_dev *adev);
-int aries_pci_mmap_bar(struct aries_open_dev *adev, struct vm_area_struct *vma);
+int aries_pci_mmap_bar(struct aries_open_dev *adev, struct file *filp, struct vm_area_struct *vma);
+void aries_pci_revoke_mmaps(struct aries_open_dev *adev);
 ssize_t aries_pci_bar_rw(struct aries_open_dev *adev, char __user *buf, size_t count,
 			 loff_t off, bool write);
 
@@ -452,6 +463,7 @@ int aries_tel_power(struct aries_open_dev *adev, enum aries_power_metric metric,
 
 /* aries_dma.c */
 void aries_dma_init(struct aries_open_dev *adev);
+u64 aries_dma_max_single_bytes(void);
 int aries_dma_stop_all(struct aries_open_dev *adev);
 void aries_dma_wake_all(struct aries_open_dev *adev);
 void aries_dma_drain_graveyard(struct aries_open_dev *adev);

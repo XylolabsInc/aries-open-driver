@@ -251,7 +251,8 @@ struct aries_open_fast_info {
 	__u32 active_fds;
 	__u32 monitor_fds;
 	__u32 hwmon_registered;
-	__u32 reserved[5];
+	__u32 max_dma_bytes;
+	__u32 reserved[4];
 };
 
 struct aries_open_dma_poll_job {
