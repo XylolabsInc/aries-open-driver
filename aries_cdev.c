@@ -11,6 +11,7 @@
 #include <linux/dma-direction.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -29,36 +30,55 @@ static void proc_free_cb(void *ptr, void *arg)
 	kfree(ptr);
 }
 
+/* Normalise boolean bytes copied from userspace to strict 0/1 values */
+static void sanitize_core_selection(struct aries_core_selection *sel)
+{
+	u8 *raw = (u8 *)sel->cores;
+	int i;
+
+	for (i = 0; i < ARIES_NUM_ALL_CORES; i++)
+		sel->cores[i] = (raw[i] != 0);
+}
+
 static int aries_cdev_open(struct inode *inode, struct file *filp)
 {
 	struct aries_open_dev *adev = container_of(inode->i_cdev, struct aries_open_dev, cdev);
 	struct aries_open_file *afp;
 	struct aries_proc_ctx *proc = NULL;
-	bool created_proc = false;
 	pid_t tgid = current->tgid;
 	int ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+	down_read(&adev->io_sem);
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+		up_read(&adev->io_sem);
 		return -ENODEV;
+	}
 
 	afp = kzalloc(sizeof(*afp), GFP_KERNEL);
-	if (!afp)
+	if (!afp) {
+		up_read(&adev->io_sem);
 		return -ENOMEM;
+	}
+
+	aries_dev_get(adev);
+	WRITE_ONCE(adev->mmap_mapping, filp->f_mapping);
 
 	afp->adev = adev;
 	afp->monitor_mode = ((filp->f_flags & O_SYNC) == O_SYNC);
+	atomic64_set(&afp->pinned_bytes, 0);
 	filp->private_data = afp;
 
 	if (afp->monitor_mode) {
 		mutex_lock(&adev->dev_lock);
 		adev->info.driver.ref_count.monitor++;
 		mutex_unlock(&adev->dev_lock);
+		up_read(&adev->io_sem);
 		return 0;
 	}
 
 	ret = rhashtable_init(&afp->dma_ctxs, &aries_dma_rht_params);
 	if (ret < 0)
-		goto err_free_afp;
+		goto err_put;
 	afp->dma_ht_init = true;
 
 	ret = rhashtable_init(&afp->ddr_allocs, &aries_ddr_rht_params);
@@ -78,6 +98,7 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 		proc->pid = tgid;
 		atomic_set(&proc->refcount, 1);
 		atomic_set(&proc->infer_count, 0);
+		atomic64_set(&proc->mem_used, 0);
 		ret = rhashtable_insert_fast(&adev->proc_table, &proc->node, aries_proc_rht_params);
 		if (ret < 0) {
 			kfree(proc);
@@ -85,7 +106,6 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 			goto err_free_ddr_ht;
 		}
 		adev->proc_count++;
-		created_proc = true;
 	} else {
 		atomic_inc(&proc->refcount);
 	}
@@ -96,7 +116,7 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 	adev->info.driver.ref_count.active++;
 	mutex_unlock(&adev->dev_lock);
 
-	(void)created_proc;
+	up_read(&adev->io_sem);
 	return 0;
 
 err_free_ddr_ht:
@@ -105,19 +125,25 @@ err_free_ddr_ht:
 err_free_dma_ht:
 	rhashtable_destroy(&afp->dma_ctxs);
 	afp->dma_ht_init = false;
-err_free_afp:
+err_put:
 	kfree(afp);
+	up_read(&adev->io_sem);
+	aries_dev_put(adev);
 	return ret;
 }
 
 static int aries_cdev_release(struct inode *inode, struct file *filp)
 {
 	struct aries_open_file *afp = filp->private_data;
-	struct aries_open_dev *adev = container_of(inode->i_cdev, struct aries_open_dev, cdev);
+	struct aries_open_dev *adev;
 
+	(void)inode;
 	if (!afp)
 		return 0;
 
+	adev = afp->adev;
+
+	down_read(&adev->io_sem);
 	aries_snapshot_release(adev, afp);
 
 	if (!afp->monitor_mode) {
@@ -126,7 +152,7 @@ static int aries_cdev_release(struct inode *inode, struct file *filp)
 		aries_dma_free_all_user(afp);
 
 		mutex_lock(&adev->dev_lock);
-		if (atomic_dec_return(&adev->active_fds) == 0)
+		if (atomic_dec_return(&adev->active_fds) == 0 && !atomic_read(&adev->removing))
 			aries_hw_set_active(adev, false);
 		if (adev->info.driver.ref_count.active > 0)
 			adev->info.driver.ref_count.active--;
@@ -145,8 +171,10 @@ static int aries_cdev_release(struct inode *inode, struct file *filp)
 			adev->info.driver.ref_count.monitor--;
 		mutex_unlock(&adev->dev_lock);
 	}
+	up_read(&adev->io_sem);
 
 	kfree(afp);
+	aries_dev_put(adev);
 	return 0;
 }
 
@@ -160,21 +188,34 @@ static ssize_t aries_cdev_rw(struct file *filp, char __user *buf, size_t count,
 
 	if (count == 0)
 		return 0;
-	if (!aries_open_pci_online(adev->pdev))
+	if (off < 0)
+		return -EINVAL;
+	if (afp->monitor_mode && write)
+		return -EACCES;
+
+	down_read(&adev->io_sem);
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+		up_read(&adev->io_sem);
 		return -ENODEV;
+	}
 
 	if (off >= (loff_t)ARIES_DRAM_BASE_ADDR ||
 	    (off >= (loff_t)ARIES_INTERNAL_START && off < (loff_t)ARIES_INTERNAL_END &&
 	     count != sizeof(u32))) {
-		ret = aries_dma_direct_rw(adev, buf, count, off,
-					  write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+		if (afp->monitor_mode) {
+			ret = -EACCES;
+		} else {
+			ret = aries_dma_direct_rw(afp, buf, count, off,
+						  write ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
+		}
 	} else if ((off >= (loff_t)ARIES_NPU_REG_START && off < (loff_t)ARIES_NPU_REG_END) ||
 		   (off >= (loff_t)ARIES_SYS_REG_START && off < (loff_t)ARIES_SYS_REG_END) ||
 		   (off >= (loff_t)ARIES_INTERNAL_START && off < (loff_t)ARIES_INTERNAL_END)) {
 		ret = aries_pci_bar_rw(adev, buf, count, off, write);
 	} else {
-		return -EINVAL;
+		ret = -EINVAL;
 	}
+	up_read(&adev->io_sem);
 
 	if (ret > 0)
 		*f_pos += ret;
@@ -195,8 +236,16 @@ static ssize_t aries_cdev_write(struct file *filp, const char __user *buf, size_
 static int aries_cdev_mmap(struct file *filp, struct vm_area_struct *vma)
 {
 	struct aries_open_file *afp = filp->private_data;
+	struct aries_open_dev *adev = afp->adev;
+	int ret;
 
-	return aries_pci_mmap_bar(afp->adev, vma);
+	if (afp->monitor_mode)
+		return -EACCES;
+
+	down_read(&adev->io_sem);
+	ret = aries_pci_mmap_bar(adev, vma);
+	up_read(&adev->io_sem);
+	return ret;
 }
 
 static long handle_fast_info(struct aries_open_dev *adev, unsigned long arg)
@@ -234,14 +283,46 @@ static long handle_fast_info(struct aries_open_dev *adev, unsigned long arg)
 	return 0;
 }
 
-static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long handle_get_monitor_info(struct aries_open_dev *adev, unsigned long arg)
 {
-	struct aries_open_file *afp = filp->private_data;
-	struct aries_open_dev *adev = afp->adev;
+	struct aries_core_monitor_req req;
+	struct aries_core_monitor_req __user *ureq = (struct aries_core_monitor_req __user *)arg;
+	size_t ring_bytes = sizeof(struct time_est) * TOTAL_TIME_QUEUE_ENTRIES * ARIES_NUM_ALL_CORES;
+	struct time_est *ring_copy;
+	int head_copy[ARIES_NUM_ALL_CORES];
 	long ret = 0;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+	if (copy_from_user(&req, ureq, sizeof(req.npu_ts_us)))
+		return -EFAULT;
+
+	ring_copy = kvmalloc(ring_bytes, GFP_KERNEL);
+	if (!ring_copy)
+		return -ENOMEM;
+
+	mutex_lock(&adev->ts_lock);
+	if (!adev->ts_ring) {
+		mutex_unlock(&adev->ts_lock);
+		kvfree(ring_copy);
 		return -ENODEV;
+	}
+	memcpy(head_copy, adev->ts_head, sizeof(head_copy));
+	memcpy(ring_copy, adev->ts_ring, ring_bytes);
+	mutex_unlock(&adev->ts_lock);
+
+	/* Copy to userspace strictly outside ts_lock to avoid IRQ thread stalls */
+	if (copy_to_user(ureq->idx_head, head_copy, sizeof(head_copy)) ||
+	    copy_to_user((void __user *)req.npu_ts_us, ring_copy, ring_bytes))
+		ret = -EFAULT;
+
+	kvfree(ring_copy);
+	return ret;
+}
+
+static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cmd,
+				    unsigned long arg)
+{
+	struct aries_open_dev *adev = afp->adev;
+	long ret = 0;
 
 	switch (cmd) {
 	case ARIES_IOC_RESET:
@@ -265,6 +346,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			return -ENOTTY;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
+		sanitize_core_selection(&req.selection);
 		ret = aries_core_lock(adev, &req, afp);
 		if (ret < 0)
 			return ret;
@@ -282,6 +364,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			return -ENOTTY;
 		if (copy_from_user(&sel, (void __user *)arg, sizeof(sel)))
 			return -EFAULT;
+		sanitize_core_selection(&sel);
 		return aries_core_unlock(adev, &sel, afp);
 	}
 
@@ -292,6 +375,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			return -ENOTTY;
 		if (copy_from_user(&sel, (void __user *)arg, sizeof(sel)))
 			return -EFAULT;
+		sanitize_core_selection(&sel);
 		return aries_core_post_infer(adev, &sel, afp);
 	}
 
@@ -302,6 +386,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			return -ENOTTY;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
+		sanitize_core_selection(&req.selection);
 		return aries_core_post_infer_cq(adev, &req, afp);
 	}
 
@@ -312,7 +397,8 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			return -ENOTTY;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
-		return aries_core_wait_done(adev, &req);
+		sanitize_core_selection(&req.selection);
+		return aries_core_wait_done(adev, &req, afp);
 	}
 
 	case ARIES_IOC_GET_SIGNAL_TYPE:
@@ -344,35 +430,18 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	case ARIES_IOC_GET_FAN_DUTY:
 		return aries_tel_fan_duty(adev);
 	case ARIES_IOC_SET_PMIC_ID:
+		if (afp->monitor_mode)
+			return -ENOTTY;
+		if (arg > 2UL)
+			return -EINVAL;
 		return aries_tel_set_extra_pmic(adev, (int)arg);
 	case ARIES_IOC_GET_PMIC_ID:
 		return aries_tel_get_extra_pmic(adev);
 	case ARIES_IOC_GET_FD_COUNT:
 		return atomic_read(&adev->active_fds);
 
-	case ARIES_IOC_GET_MONITOR_INFO: {
-		struct aries_core_monitor_req req;
-		struct aries_core_monitor_req __user *ureq =
-			(struct aries_core_monitor_req __user *)arg;
-
-		if (copy_from_user(&req, ureq, sizeof(req.npu_ts_us)))
-			return -EFAULT;
-
-		mutex_lock(&adev->ts_lock);
-		if (!adev->ts_ring) {
-			mutex_unlock(&adev->ts_lock);
-			return -ENODEV;
-		}
-		if (copy_to_user(ureq->idx_head, adev->ts_head, sizeof(adev->ts_head)) ||
-		    copy_to_user((void __user *)req.npu_ts_us, adev->ts_ring,
-				 sizeof(struct time_est) * TOTAL_TIME_QUEUE_ENTRIES *
-				 ARIES_NUM_ALL_CORES)) {
-			mutex_unlock(&adev->ts_lock);
-			return -EFAULT;
-		}
-		mutex_unlock(&adev->ts_lock);
-		return 0;
-	}
+	case ARIES_IOC_GET_MONITOR_INFO:
+		return handle_get_monitor_info(adev, arg);
 
 	case ARIES_IOC_ALLOC_NPU_DDR: {
 		aries_memory req;
@@ -514,6 +583,22 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	}
 }
 
+static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct aries_open_file *afp = filp->private_data;
+	struct aries_open_dev *adev = afp->adev;
+	long ret;
+
+	down_read(&adev->io_sem);
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+		up_read(&adev->io_sem);
+		return -ENODEV;
+	}
+	ret = aries_cdev_ioctl_locked(afp, cmd, arg);
+	up_read(&adev->io_sem);
+	return ret;
+}
+
 static const struct file_operations aries_open_fops = {
 	.owner = THIS_MODULE,
 	.open = aries_cdev_open,
@@ -524,11 +609,24 @@ static const struct file_operations aries_open_fops = {
 	.unlocked_ioctl = aries_cdev_ioctl,
 };
 
-int aries_cdev_setup(struct aries_open_dev *adev, int major, int minor)
+int aries_cdev_init_state(struct aries_open_dev *adev)
 {
 	int ret;
 
 	BUILD_BUG_ON(sizeof(struct aries_driver_info) != 128);
+	BUILD_BUG_ON(sizeof(struct aries_core_selection) != 10);
+	BUILD_BUG_ON(sizeof(struct aries_core_selection_with_mode) != 32);
+	BUILD_BUG_ON(sizeof(struct aries_core_selection_with_value) != 16);
+	BUILD_BUG_ON(sizeof(struct time_est) != 24);
+	BUILD_BUG_ON(sizeof(struct process_info) != 16);
+	BUILD_BUG_ON(sizeof(struct aries_snapshot_result) != 24);
+#ifdef CONFIG_64BIT
+	BUILD_BUG_ON(sizeof(struct aries_core_selection_with_timeout) != 24);
+	BUILD_BUG_ON(sizeof(struct aries_core_monitor_req) != 48);
+	BUILD_BUG_ON(sizeof(aries_memory) != 32);
+	BUILD_BUG_ON(sizeof(aries_dma_memory) != 32);
+	BUILD_BUG_ON(sizeof(aries_dma_job) != 40);
+#endif
 	BUILD_BUG_ON(sizeof(struct aries_open_fast_info) != 72);
 	BUILD_BUG_ON(sizeof(struct aries_open_dma_poll_job) != 40);
 	BUILD_BUG_ON(sizeof(struct aries_open_cq_batch) != 528);
@@ -536,27 +634,47 @@ int aries_cdev_setup(struct aries_open_dev *adev, int major, int minor)
 	ret = rhashtable_init(&adev->proc_table, &aries_proc_rht_params);
 	if (ret < 0)
 		return ret;
+	adev->proc_ht_init = true;
 	adev->proc_count = 0;
+	return 0;
+}
+
+void aries_cdev_destroy_state(struct aries_open_dev *adev)
+{
+	if (!adev->proc_ht_init)
+		return;
+	rhashtable_free_and_destroy(&adev->proc_table, proc_free_cb, NULL);
+	adev->proc_ht_init = false;
+}
+
+int aries_cdev_register(struct aries_open_dev *adev, struct class *cls, int major, int minor)
+{
+	int ret;
+
+	adev->dev.devt = MKDEV(major, minor);
+	adev->dev.class = cls;
+	adev->dev.parent = &adev->pdev->dev;
+	adev->dev.groups = aries_chip_attr_groups;
+	dev_set_drvdata(&adev->dev, adev);
+
+	ret = dev_set_name(&adev->dev, "%s%d", ARIES_OPEN_DEVICE_NAME, minor);
+	if (ret < 0)
+		return ret;
 
 	cdev_init(&adev->cdev, &aries_open_fops);
 	adev->cdev.owner = THIS_MODULE;
 
-	ret = cdev_add(&adev->cdev, MKDEV(major, minor), 1);
-	if (ret < 0) {
-		rhashtable_destroy(&adev->proc_table);
+	ret = cdev_device_add(&adev->cdev, &adev->dev);
+	if (ret < 0)
 		return ret;
-	}
 
 	aries_hw_set_active(adev, false);
 	return 0;
 }
 
-void aries_cdev_teardown(struct aries_open_dev *adev)
+void aries_cdev_unregister(struct aries_open_dev *adev)
 {
-	cdev_del(&adev->cdev);
-
 	if (aries_open_pci_online(adev->pdev))
 		aries_hw_set_active(adev, true);
-
-	rhashtable_free_and_destroy(&adev->proc_table, proc_free_cb, NULL);
+	cdev_device_del(&adev->cdev, &adev->dev);
 }

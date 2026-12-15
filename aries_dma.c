@@ -11,9 +11,12 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/highmem.h>
+#include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/processor.h>
+#include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 
@@ -37,7 +40,9 @@
 #define ARIES_DMA_STATUS_EOC_OK     BIT(2)
 
 #define ARIES_DMA_DEFAULT_POLL_US   20000U
+#define ARIES_DMA_STOP_TIMEOUT_MS   10U
 #define ARIES_DMA_MAX_DESC_BYTES    (16U * 1024U * 1024U)
+#define ARIES_DESCS_PER_PAGE        (PAGE_SIZE / sizeof(struct aries_dma_sg_desc))
 
 const struct rhashtable_params aries_dma_rht_params = {
 	.key_len = sizeof(u64),
@@ -51,11 +56,24 @@ void aries_dma_init(struct aries_open_dev *adev)
 
 	atomic_set(&adev->tx_rr, 0);
 	atomic_set(&adev->rx_rr, 0);
+	atomic_set(&adev->dma_dead, 0);
+	atomic64_set(&adev->total_pinned_bytes, 0);
+	mutex_init(&adev->graveyard_lock);
+	INIT_LIST_HEAD(&adev->dma_graveyard);
+
 	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++) {
 		mutex_init(&adev->dma_chans[c].lock);
 		init_waitqueue_head(&adev->dma_chans[c].waitq);
 		adev->dma_chans[c].state = ARIES_DMA_STATE_READY;
 	}
+}
+
+void aries_dma_wake_all(struct aries_open_dev *adev)
+{
+	int c;
+
+	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++)
+		wake_up_interruptible_all(&adev->dma_chans[c].waitq);
 }
 
 static enum aries_dma_chan pick_dma_chan(struct aries_open_dev *adev, enum dma_data_direction dir)
@@ -75,82 +93,200 @@ void aries_dma_irq_notify(struct aries_open_dev *adev, u32 istatus_host)
 	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++) {
 		u32 mask = BIT(c);
 
-		if (istatus_host & mask) {
-			WRITE_ONCE(adev->dma_chans[c].state, ARIES_DMA_STATE_OK);
-			wake_up_interruptible(&adev->dma_chans[c].waitq);
-		} else if (err_bits & mask) {
+		if (err_bits & mask) {
 			WRITE_ONCE(adev->dma_chans[c].state, ARIES_DMA_STATE_ERR);
+			wake_up_interruptible(&adev->dma_chans[c].waitq);
+		} else if (istatus_host & mask) {
+			WRITE_ONCE(adev->dma_chans[c].state, ARIES_DMA_STATE_OK);
 			wake_up_interruptible(&adev->dma_chans[c].waitq);
 		}
 	}
 }
 
-static int dma_chan_abort(struct aries_open_dev *adev, enum aries_dma_chan chan)
+static bool is_l2sram_overlap(u64 addr, u64 size)
 {
-	u32 ctrl, status;
+	u64 end;
 
-	if (!aries_open_pci_online(adev->pdev))
-		return -ENODEV;
-
-	ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
-	if (ctrl == 0xFFFFFFFFU)
-		return -ENODEV;
-	if (!(ctrl & BIT(0)))
-		return 0;
-
-	ctrl &= ~BIT(0);
-	aries_dreg_write(adev, ctrl, chan, ARIES_DREG_CONTROL);
-
-	status = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
-	if (status == 0xFFFFFFFFU)
-		return -ENODEV;
-	if (!(status & ARIES_DMA_STATUS_STOPPED))
-		return -EIO;
-	if (status & ARIES_DMA_STATUS_ERR_MASK)
-		return -EIO;
-	return 0;
+	if (size == 0 || addr + size < addr)
+		return true;
+	end = addr + size;
+	if (addr < ARIES_L2SRAM0_END && end > ARIES_L2SRAM0_START)
+		return true;
+	if (addr < ARIES_L2SRAM1_END && end > ARIES_L2SRAM1_START)
+		return true;
+	return false;
 }
 
-void aries_dma_abort_all(struct aries_open_dev *adev)
+/*
+ * Stop a PLDA DMA channel and poll DREG_STATUS until quiescent is confirmed.
+ * Returns 0 only when the engine is provably stopped/completed (or the PCI link is gone).
+ */
+static int dma_chan_stop(struct aries_open_dev *adev, enum aries_dma_chan chan)
 {
-	int c;
+	ktime_t deadline;
+	u32 orig_ctrl, ctrl, cur_ctrl, status;
+	bool was_running;
+	int iter = 0;
 
-	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++)
-		dma_chan_abort(adev, (enum aries_dma_chan)c);
+	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
+
+	orig_ctrl = ioread32(adev->bar_dma +
+			     ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
+			      (size_t)ARIES_DREG_CONTROL) * 4);
+	if (orig_ctrl == 0xFFFFFFFFU)
+		return -ENODEV;
+
+	was_running = (orig_ctrl & BIT(0)) != 0;
+	if (was_running) {
+		ctrl = orig_ctrl & ~BIT(0);
+		iowrite32(ctrl, adev->bar_dma +
+			  ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
+			   (size_t)ARIES_DREG_CONTROL) * 4);
+	}
+
+	deadline = ktime_add_ms(ktime_get(), ARIES_DMA_STOP_TIMEOUT_MS);
+	for (;;) {
+		cur_ctrl = ioread32(adev->bar_dma +
+				    ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
+				     (size_t)ARIES_DREG_CONTROL) * 4);
+		status = ioread32(adev->bar_dma +
+				  ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
+				   (size_t)ARIES_DREG_STATUS) * 4);
+		if (status == 0xFFFFFFFFU || cur_ctrl == 0xFFFFFFFFU)
+			return -ENODEV;
+		if (status & ARIES_DMA_STATUS_STOPPED)
+			return 0;
+		if (!(cur_ctrl & BIT(0)) &&
+		    (status & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK |
+			       ARIES_DMA_STATUS_ERR_MASK)))
+			return 0;
+		/* If channel was never enabled and reports idle (0), it is quiescent */
+		if (!was_running && status == 0 && !(cur_ctrl & BIT(0)))
+			return 0;
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		if (iter++ < 20)
+			udelay(5);
+		else
+			usleep_range(50, 100);
+	}
+
+	return -EIO;
 }
 
-static int count_16mb_splits(struct sg_table *sgt, int nents)
+static void dma_mark_dead(struct aries_open_dev *adev, enum aries_dma_chan chan, u32 status)
+{
+	if (atomic_xchg(&adev->dma_dead, 1) == 0) {
+		pci_clear_master(adev->pdev);
+		dev_err(&adev->pdev->dev,
+			"DMA ch%d failed to quiesce (status=0x%08x); bus mastering disabled\n",
+			chan, status);
+	}
+}
+
+int aries_dma_stop_all(struct aries_open_dev *adev)
+{
+	int c, ret = 0;
+
+	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++) {
+		int r = dma_chan_stop(adev, (enum aries_dma_chan)c);
+
+		if (r < 0 && r != -ENODEV) {
+			dma_mark_dead(adev, (enum aries_dma_chan)c, 0);
+			ret = r;
+		}
+	}
+	return ret;
+}
+
+static unsigned int count_total_descs(struct sg_table *sgt, int nents, u64 *total_bytes_out)
 {
 	struct scatterlist *sg;
-	int i, extra = 0;
+	unsigned int total = 0;
+	u64 bytes = 0;
+	int i;
 
 	for_each_sg(sgt->sgl, sg, nents, i) {
 		unsigned int len = sg_dma_len(sg);
 
-		if (len > ARIES_DMA_MAX_DESC_BYTES)
-			extra += (int)((len - 1U) >> 24);
+		bytes += len;
+		if (len == 0)
+			continue;
+		total += (len + ARIES_DMA_MAX_DESC_BYTES - 1U) / ARIES_DMA_MAX_DESC_BYTES;
 	}
-	return extra;
+	if (total_bytes_out)
+		*total_bytes_out = bytes;
+	return total;
 }
 
-static void fill_desc(struct aries_dma_sg_desc *d, u64 sg_addr, u64 next_addr, u32 ctrl_val)
+static inline struct aries_dma_sg_desc *desc_at(struct aries_dma_desc_page *pages, unsigned int idx)
 {
+	return &pages[idx / ARIES_DESCS_PER_PAGE].descs[idx % ARIES_DESCS_PER_PAGE];
+}
+
+static inline dma_addr_t desc_daddr_at(struct aries_dma_desc_page *pages, unsigned int idx)
+{
+	return pages[idx / ARIES_DESCS_PER_PAGE].daddr +
+	       (dma_addr_t)((idx % ARIES_DESCS_PER_PAGE) * sizeof(struct aries_dma_sg_desc));
+}
+
+static void fill_desc(struct aries_dma_sg_desc *d, u64 sg_addr, u64 next_addr,
+		      u32 ctrl_val, bool eoc)
+{
+	u64 next_word = (next_addr & 0xFFFFFFE0ULL) | 0x12ULL | (eoc ? 1ULL : 0ULL);
+
 	d->status = 0;
 	d->control = cpu_to_le32(ctrl_val);
 	d->src_l = cpu_to_le32((u32)(sg_addr & 0xFFFFFFFFULL));
 	d->src_h = cpu_to_le32((u32)(sg_addr >> 32));
 	d->dst_l = cpu_to_le32((u32)(sg_addr & 0xFFFFFFFFULL));
 	d->dst_h = cpu_to_le32((u32)(sg_addr >> 32));
-	/* [31:5] 32B-aligned next addr, [4] ready, [1] abort-on-err */
-	d->next_l = cpu_to_le32((u32)((next_addr & 0xFFFFFFE0ULL) | 0x12ULL));
+	d->next_l = cpu_to_le32((u32)next_word);
 	d->next_h = cpu_to_le32((u32)(next_addr >> 32));
 }
 
-static void build_sg_descs(struct sg_table *sgt, int nents, struct aries_dma_sg_desc *descs,
-			   dma_addr_t base_daddr)
+static void free_desc_pages(struct pci_dev *pdev, struct aries_dma_desc_page *pages,
+			    unsigned int nr_pages)
+{
+	unsigned int i;
+
+	if (!pages)
+		return;
+	for (i = 0; i < nr_pages; i++) {
+		if (pages[i].descs)
+			dma_free_coherent(&pdev->dev, PAGE_SIZE, pages[i].descs, pages[i].daddr);
+	}
+	kvfree(pages);
+}
+
+static int alloc_and_build_descs(struct pci_dev *pdev, struct sg_table *sgt, int nents,
+				 struct aries_sg_mapping *map)
 {
 	struct scatterlist *sg;
-	int si, di = 0;
+	u64 total_bytes = 0;
+	unsigned int total_descs, nr_desc_pages, i, di = 0;
+	int si;
+
+	total_descs = count_total_descs(sgt, nents, &total_bytes);
+	if (total_descs == 0 || total_bytes == 0 || total_bytes > U32_MAX)
+		return -EINVAL;
+
+	nr_desc_pages = DIV_ROUND_UP(total_descs, ARIES_DESCS_PER_PAGE);
+	map->desc_pages = kvcalloc(nr_desc_pages, sizeof(*map->desc_pages), GFP_KERNEL);
+	if (!map->desc_pages)
+		return -ENOMEM;
+
+	for (i = 0; i < nr_desc_pages; i++) {
+		map->desc_pages[i].descs = dma_alloc_coherent(&pdev->dev, PAGE_SIZE,
+							      &map->desc_pages[i].daddr,
+							      GFP_KERNEL);
+		if (!map->desc_pages[i].descs) {
+			free_desc_pages(pdev, map->desc_pages, i);
+			map->desc_pages = NULL;
+			return -ENOMEM;
+		}
+	}
 
 	for_each_sg(sgt->sgl, sg, nents, si) {
 		unsigned int len = sg_dma_len(sg);
@@ -160,26 +296,79 @@ static void build_sg_descs(struct sg_table *sgt, int nents, struct aries_dma_sg_
 
 		for (ci = 0; ci < full_chunks; ci++) {
 			u64 addr = (u64)sg_dma_address(sg) + ((u64)ci << 24);
-			u64 next = (u64)base_daddr + sizeof(*descs) * (u64)(di + 1);
+			bool eoc = (di + 1 == total_descs);
+			u64 next = eoc ? 0 : (u64)desc_daddr_at(map->desc_pages, di + 1);
 
-			fill_desc(&descs[di], addr, next, 0); /* 0 encodes 16 MiB */
+			fill_desc(desc_at(map->desc_pages, di), addr, next, 0, eoc);
 			di++;
 		}
 		if (rem) {
 			u64 addr = (u64)sg_dma_address(sg) + ((u64)full_chunks << 24);
-			u64 next = (u64)base_daddr + sizeof(*descs) * (u64)(di + 1);
+			bool eoc = (di + 1 == total_descs);
+			u64 next = eoc ? 0 : (u64)desc_daddr_at(map->desc_pages, di + 1);
 
-			fill_desc(&descs[di], addr, next, rem << 8);
+			fill_desc(desc_at(map->desc_pages, di), addr, next, rem << 8, eoc);
 			di++;
 		}
 		if (sg_is_last(sg))
 			break;
 	}
 
-	if (di > 0)
-		descs[di - 1].next_l |= cpu_to_le32(1U); /* End of Chain */
+	dma_wmb();
+	map->nr_desc_pages = nr_desc_pages;
+	map->nr_descs = total_descs;
+	map->first_desc_daddr = map->desc_pages[0].daddr;
+	map->mapped_bytes = total_bytes;
+	return 0;
+}
 
-	flush_kernel_vmap_range(descs, (int)(sizeof(*descs) * (size_t)di));
+static u64 max_single_dma_bytes(void)
+{
+	unsigned long cfg = aries_max_dma_bytes;
+
+	if (cfg == 0)
+		cfg = ARIES_DMA_MAX_XFER_DEFAULT;
+	if (cfg > ARIES_DMA_MAX_XFER_HARD)
+		cfg = ARIES_DMA_MAX_XFER_HARD;
+	return (u64)cfg;
+}
+
+static u64 max_global_pinned_bytes(void)
+{
+	u64 quarter_ram = ((u64)totalram_pages() * (u64)PAGE_SIZE) / 4ULL;
+
+	return max_t(u64, quarter_ram, ARIES_DMA_MAX_XFER_DEFAULT);
+}
+
+static int reserve_pin_quota(struct aries_open_file *afp, u64 bytes)
+{
+	struct aries_open_dev *adev = afp->adev;
+	u64 fd_after, glob_after;
+
+	if (bytes == 0 || bytes > max_single_dma_bytes())
+		return -EINVAL;
+
+	fd_after = (u64)atomic64_add_return((s64)bytes, &afp->pinned_bytes);
+	if (fd_after > ARIES_DMA_MAX_FD_PINNED) {
+		atomic64_sub((s64)bytes, &afp->pinned_bytes);
+		return -ENOMEM;
+	}
+
+	glob_after = (u64)atomic64_add_return((s64)bytes, &adev->total_pinned_bytes);
+	if (glob_after > max_global_pinned_bytes()) {
+		atomic64_sub((s64)bytes, &adev->total_pinned_bytes);
+		atomic64_sub((s64)bytes, &afp->pinned_bytes);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+static void release_pin_quota(struct aries_open_file *afp, struct aries_open_dev *adev, u64 bytes)
+{
+	if (afp)
+		atomic64_sub((s64)bytes, &afp->pinned_bytes);
+	if (adev)
+		atomic64_sub((s64)bytes, &adev->total_pinned_bytes);
 }
 
 static int map_user_sg(struct aries_open_dev *adev, u64 user_addr, size_t size,
@@ -189,22 +378,33 @@ static int map_user_sg(struct aries_open_dev *adev, u64 user_addr, size_t size,
 	struct pci_dev *pdev = adev->pdev;
 	unsigned long start = (unsigned long)user_addr;
 	unsigned long end = start + size;
+	unsigned long nr_pages_ul;
 	unsigned int nr_pages;
 	struct page **pages;
+	struct mm_struct *mm = current->mm;
 	int pinned, mapped, ret;
-	size_t descs_bytes;
 
-	if (size == 0 || end < start)
+	memset(map, 0, sizeof(*map));
+	INIT_LIST_HEAD(&map->graveyard_node);
+
+	if (!mm || size == 0 || end < start || size > max_single_dma_bytes())
 		return -EINVAL;
 
-	nr_pages = (unsigned int)((((end + PAGE_SIZE - 1) & PAGE_MASK) - (start & PAGE_MASK)) >>
-				  PAGE_SHIFT);
-	if (nr_pages == 0)
+	nr_pages_ul = (ALIGN(end, PAGE_SIZE) - (start & PAGE_MASK)) >> PAGE_SHIFT;
+	if (nr_pages_ul == 0 || nr_pages_ul > (unsigned long)(INT_MAX / sizeof(*pages)))
 		return -EINVAL;
+	nr_pages = (unsigned int)nr_pages_ul;
+
+	ret = account_locked_vm(mm, nr_pages_ul, true);
+	if (ret < 0)
+		return ret;
+	mmgrab(mm);
 
 	pages = kvcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
-	if (!pages)
-		return -ENOMEM;
+	if (!pages) {
+		ret = -ENOMEM;
+		goto err_unaccount;
+	}
 
 	pinned = pin_user_pages_fast(start, (int)nr_pages, gup_flags | FOLL_LONGTERM, pages);
 	if (pinned < 0) {
@@ -229,20 +429,25 @@ static int map_user_sg(struct aries_open_dev *adev, u64 user_addr, size_t size,
 		goto err_sgt;
 	}
 
-	descs_bytes = PAGE_ALIGN(sizeof(struct aries_dma_sg_desc) *
-				 (size_t)(mapped + count_16mb_splits(&map->sgt, mapped)));
-	map->descs = dma_alloc_coherent(&pdev->dev, descs_bytes, &map->descs_daddr, GFP_KERNEL);
-	if (!map->descs) {
-		ret = -ENOMEM;
+	ret = alloc_and_build_descs(pdev, &map->sgt, mapped, map);
+	if (ret < 0)
 		goto err_unmap;
+
+	if (map->mapped_bytes != (u64)size) {
+		ret = -EIO;
+		goto err_descs;
 	}
 
-	build_sg_descs(&map->sgt, mapped, map->descs, map->descs_daddr);
 	map->pages = pages;
-	map->descs_size = descs_bytes;
 	map->nr_pages = nr_pages;
+	map->dir = dir;
+	map->mm = mm;
+	map->pdev = pdev;
 	return 0;
 
+err_descs:
+	free_desc_pages(pdev, map->desc_pages, map->nr_desc_pages);
+	map->desc_pages = NULL;
 err_unmap:
 	dma_unmap_sg(&pdev->dev, map->sgt.sgl, (int)map->sgt.nents, dir);
 err_sgt:
@@ -251,39 +456,105 @@ err_unpin:
 	unpin_user_pages_dirty_lock(pages, nr_pages, false);
 err_pages:
 	kvfree(pages);
+err_unaccount:
+	account_locked_vm(mm, nr_pages_ul, false);
+	mmdrop(mm);
 	return ret;
 }
 
-static void unmap_user_sg(struct pci_dev *pdev, enum dma_data_direction dir,
-			  struct aries_sg_mapping *map)
+static void unmap_user_sg(struct aries_sg_mapping *map)
 {
-	dma_free_coherent(&pdev->dev, map->descs_size, map->descs, map->descs_daddr);
-	dma_unmap_sg(&pdev->dev, map->sgt.sgl, (int)map->sgt.nents, dir);
+	if (!map->pages)
+		return;
+
+	free_desc_pages(map->pdev, map->desc_pages, map->nr_desc_pages);
+	map->desc_pages = NULL;
+	dma_unmap_sg(&map->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, map->dir);
 	sg_free_table(&map->sgt);
-	unpin_user_pages_dirty_lock(map->pages, map->nr_pages, dir != DMA_TO_DEVICE);
+	unpin_user_pages_dirty_lock(map->pages, map->nr_pages, map->dir != DMA_TO_DEVICE);
 	kvfree(map->pages);
+	map->pages = NULL;
+
+	if (map->mm) {
+		account_locked_vm(map->mm, map->nr_pages, false);
+		mmdrop(map->mm);
+		map->mm = NULL;
+	}
+}
+
+static void quarantine_mapping(struct aries_open_dev *adev, struct aries_sg_mapping *map)
+{
+	struct aries_sg_mapping *q = kmalloc(sizeof(*q), GFP_KERNEL);
+
+	if (!q) {
+		dev_err(&adev->pdev->dev, "OOM quarantining active DMA mapping; intentionally leaking\n");
+		return;
+	}
+	*q = *map;
+	INIT_LIST_HEAD(&q->graveyard_node);
+	memset(map, 0, sizeof(*map));
+
+	mutex_lock(&adev->graveyard_lock);
+	list_add_tail(&q->graveyard_node, &adev->dma_graveyard);
+	mutex_unlock(&adev->graveyard_lock);
+}
+
+void aries_dma_drain_graveyard(struct aries_open_dev *adev)
+{
+	struct aries_sg_mapping *q, *tmp;
+
+	mutex_lock(&adev->graveyard_lock);
+	list_for_each_entry_safe(q, tmp, &adev->dma_graveyard, graveyard_node) {
+		list_del(&q->graveyard_node);
+		unmap_user_sg(q);
+		kfree(q);
+	}
+	mutex_unlock(&adev->graveyard_lock);
+}
+
+static unsigned long dma_irq_timeout_jiffies(size_t size)
+{
+	/* Base 5 s plus 50 ms per MiB, capped at 60 s */
+	unsigned long ms = 5000UL + ((unsigned long)(size >> 20) * 50UL);
+
+	if (ms > 60000UL)
+		ms = 60000UL;
+	return msecs_to_jiffies(ms);
 }
 
 static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_addr_t dst_addr,
-			  size_t size, enum dma_data_direction dir, bool sg_mode,
-			  bool use_poll, u32 poll_timeout_us)
+			  u32 xfer_len, enum dma_data_direction dir, bool sg_mode,
+			  bool use_poll, u32 poll_timeout_us, bool *stop_failed_out)
 {
 	enum aries_dma_chan chan;
-	u32 ctrl;
+	u32 ctrl, st;
 	ssize_t ret;
+	int stop_rc;
 
-	if (!aries_open_pci_online(adev->pdev))
+	*stop_failed_out = false;
+
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
+	if (atomic_read(&adev->dma_dead))
+		return -EIO;
 
 	chan = pick_dma_chan(adev, dir);
 	ret = mutex_lock_interruptible(&adev->dma_chans[chan].lock);
 	if (ret < 0)
 		return ret;
 
-	if (!aries_open_pci_online(adev->pdev)) {
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
+	if (atomic_read(&adev->dma_dead)) {
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	/* Clear any stale bridge completion/error status for this channel before starting */
+	aries_breg_write(adev, BIT(chan) | BIT(chan + 8), ARIES_BREG_ISTATUS_HOST);
+	WRITE_ONCE(adev->dma_chans[chan].state, ARIES_DMA_STATE_READY);
 
 	aries_dreg_write(adev, lower_32_bits(src_addr), chan, ARIES_DREG_SRC_ADDR_L);
 	aries_dreg_write(adev, upper_32_bits(src_addr), chan, ARIES_DREG_SRC_ADDR_H);
@@ -318,76 +589,105 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 		ctrl |= (ARIES_DMA_IRQ_IF_PCI << 12);
 	}
 
-	WRITE_ONCE(adev->dma_chans[chan].state, ARIES_DMA_STATE_READY);
-	aries_dreg_write(adev, (u32)size, chan, ARIES_DREG_LENGTH);
+	aries_dreg_write(adev, xfer_len, chan, ARIES_DREG_LENGTH);
 	aries_dreg_write(adev, ctrl, chan, ARIES_DREG_CONTROL);
 
 	if (use_poll) {
-		ktime_t deadline = ktime_add_us(ktime_get(),
-						poll_timeout_us ? poll_timeout_us :
-								  ARIES_DMA_DEFAULT_POLL_US);
-		u32 st;
+		u32 budget_us = poll_timeout_us ? min(poll_timeout_us, ARIES_DMA_MAX_POLL_US) :
+						  ARIES_DMA_DEFAULT_POLL_US;
+		ktime_t start_kt = ktime_get();
+		ktime_t deadline = ktime_add_us(start_kt, budget_us);
 
 		for (;;) {
-			if (!aries_open_pci_online(adev->pdev)) {
+			if (atomic_read(&adev->removing)) {
 				ret = -ENODEV;
-				goto out_unlock;
+				goto out_stop;
 			}
 			st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 			if (st == 0xFFFFFFFFU) {
 				ret = -ENODEV;
 				goto out_unlock;
 			}
-			if (st & ARIES_DMA_STATUS_DONE_MASK) {
-				if (st & ARIES_DMA_STATUS_ERR_MASK) {
-					dma_chan_abort(adev, chan);
-					ret = -EIO;
-					goto out_unlock;
-				}
-				if (st & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK)) {
-					/* Clear any residual W1C bridge status bit */
-					aries_breg_write(adev, BIT(chan) | BIT(chan + 8),
-							 ARIES_BREG_ISTATUS_HOST);
-					ret = dma_chan_abort(adev, chan);
-					if (ret >= 0)
-						ret = (ssize_t)size;
-					goto out_unlock;
-				}
+			if (st & ARIES_DMA_STATUS_ERR_MASK) {
+				ret = -EIO;
+				goto out_stop;
+			}
+			if (st & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK)) {
+				aries_breg_write(adev, BIT(chan) | BIT(chan + 8),
+						 ARIES_BREG_ISTATUS_HOST);
+				ret = (ssize_t)xfer_len;
+				goto out_stop;
+			}
+			if (st & ARIES_DMA_STATUS_STOPPED) {
+				ret = -EIO;
+				goto out_stop;
 			}
 			if (signal_pending(current)) {
-				dma_chan_abort(adev, chan);
 				ret = -ERESTARTSYS;
-				goto out_unlock;
+				goto out_stop;
 			}
 			if (ktime_after(ktime_get(), deadline)) {
-				dma_chan_abort(adev, chan);
 				ret = -ETIMEDOUT;
-				goto out_unlock;
+				goto out_stop;
 			}
-			cpu_relax();
+			if (ktime_us_delta(ktime_get(), start_kt) < 50)
+				cpu_relax();
+			else if (ktime_us_delta(ktime_get(), start_kt) < 500)
+				cond_resched();
+			else
+				usleep_range(20, 50);
 		}
 	} else {
-		ret = wait_event_interruptible(
+		long rem = wait_event_interruptible_timeout(
 			adev->dma_chans[chan].waitq,
 			READ_ONCE(adev->dma_chans[chan].state) != ARIES_DMA_STATE_READY ||
-			!aries_open_pci_online(adev->pdev));
-		if (ret < 0) {
-			dma_chan_abort(adev, chan);
-			goto out_unlock;
+			atomic_read(&adev->removing),
+			dma_irq_timeout_jiffies(xfer_len));
+
+		if (rem == 0) {
+			dev_warn_ratelimited(&adev->pdev->dev,
+					     "DMA IRQ timeout ch%d len=%u st=0x%08x ctl=0x%08x prc=%u ist=0x%08x imask=0x%08x\n",
+					     chan, xfer_len,
+					     aries_dreg_read(adev, chan, ARIES_DREG_STATUS),
+					     aries_dreg_read(adev, chan, ARIES_DREG_CONTROL),
+					     aries_dreg_read(adev, chan, ARIES_DREG_PRC_LENGTH),
+					     aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST),
+					     aries_breg_read(adev, ARIES_BREG_IMASK_HOST));
+			ret = -ETIMEDOUT;
+			goto out_stop;
 		}
-		if (!aries_open_pci_online(adev->pdev)) {
+		if (rem < 0) {
+			ret = rem;
+			goto out_stop;
+		}
+		if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+			ret = -ENODEV;
+			goto out_stop;
+		}
+
+		/* Confirm completion directly from DREG_STATUS before trusting state */
+		st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
+		if (st == 0xFFFFFFFFU) {
 			ret = -ENODEV;
 			goto out_unlock;
 		}
-
-		ret = dma_chan_abort(adev, chan);
-		if (ret < 0)
-			goto out_unlock;
-
-		if (READ_ONCE(adev->dma_chans[chan].state) == ARIES_DMA_STATE_OK)
-			ret = (ssize_t)size;
-		else
+		if (READ_ONCE(adev->dma_chans[chan].state) == ARIES_DMA_STATE_OK &&
+		    (st & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK)) &&
+		    !(st & ARIES_DMA_STATUS_ERR_MASK)) {
+			ret = (ssize_t)xfer_len;
+		} else {
 			ret = -EIO;
+		}
+	}
+
+out_stop:
+	stop_rc = dma_chan_stop(adev, chan);
+	if (stop_rc < 0 && stop_rc != -ENODEV) {
+		u32 cur_st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
+
+		dma_mark_dead(adev, chan, cur_st);
+		*stop_failed_out = true;
+		ret = -EIO;
 	}
 
 out_unlock:
@@ -399,34 +699,48 @@ static void dma_ctx_release(struct kref *ref)
 {
 	struct aries_dma_ctx *ctx = container_of(ref, struct aries_dma_ctx, refcount);
 
-	unmap_user_sg(ctx->pdev, ctx->dir, &ctx->map);
+	release_pin_quota(ctx->owner, ctx->adev, ctx->byte_size);
+	if (ctx->quarantined)
+		quarantine_mapping(ctx->adev, &ctx->map);
+	else
+		unmap_user_sg(&ctx->map);
 	kfree_rcu(ctx, rcu);
 }
 
 int aries_dma_alloc_user(struct aries_open_file *afp, const aries_dma_memory *req)
 {
 	struct aries_dma_ctx *ctx;
+	enum dma_data_direction dir = (enum dma_data_direction)req->direction;
 	int ret;
 
+	ret = reserve_pin_quota(afp, req->byte_size);
+	if (ret < 0)
+		return ret;
+
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
+	if (!ctx) {
+		release_pin_quota(afp, afp->adev, req->byte_size);
 		return -ENOMEM;
+	}
 
 	ret = map_user_sg(afp->adev, req->user_ptr, (size_t)req->byte_size,
-			  (enum dma_data_direction)req->direction, FOLL_WRITE, &ctx->map);
+			  dir, (dir == DMA_TO_DEVICE) ? 0 : FOLL_WRITE, &ctx->map);
 	if (ret < 0) {
 		kfree(ctx);
+		release_pin_quota(afp, afp->adev, req->byte_size);
 		return ret;
 	}
 
-	ctx->pdev = afp->adev->pdev;
+	ctx->adev = afp->adev;
+	ctx->owner = afp;
 	ctx->user_ptr = req->user_ptr;
 	ctx->byte_size = req->byte_size;
-	ctx->dir = (enum dma_data_direction)req->direction;
+	ctx->dir = dir;
 	atomic_set(&ctx->busy, 0);
+	ctx->quarantined = false;
 	kref_init(&ctx->refcount);
 
-	ret = rhashtable_insert_fast(&afp->dma_ctxs, &ctx->node, aries_dma_rht_params);
+	ret = rhashtable_lookup_insert_fast(&afp->dma_ctxs, &ctx->node, aries_dma_rht_params);
 	if (ret < 0) {
 		kref_put(&ctx->refcount, dma_ctx_release);
 		return ret;
@@ -460,6 +774,7 @@ static void dma_ctx_free_cb(void *ptr, void *arg)
 	struct aries_dma_ctx *ctx = ptr;
 
 	(void)arg;
+	ctx->owner = NULL; /* fd is closing */
 	kref_put(&ctx->refcount, dma_ctx_release);
 }
 
@@ -479,12 +794,20 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 	struct aries_sg_mapping *map;
 	struct aries_sg_mapping tmp_map;
 	bool used_tmp = false;
+	bool stop_failed = false;
 	enum dma_data_direction dir = (enum dma_data_direction)job->direction;
+	enum dma_data_direction sync_dir;
 	bool use_poll;
 	ssize_t ret;
 
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
+	if (atomic_read(&adev->dma_dead))
+		return -EIO;
+	if (job->byte_size == 0 || job->byte_size > max_single_dma_bytes())
+		return -EINVAL;
+	if (is_l2sram_overlap(job->phy_addr, job->byte_size))
+		return -EINVAL;
 
 	rcu_read_lock();
 	ctx = rhashtable_lookup_fast(&afp->dma_ctxs, &job->user_ptr, aries_dma_rht_params);
@@ -499,6 +822,10 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 		return -EBUSY;
 	}
 
+	if (ctx->quarantined) {
+		ret = -EIO;
+		goto out_put;
+	}
 	if (ctx->dir != DMA_BIDIRECTIONAL && ctx->dir != dir) {
 		ret = -EINVAL;
 		goto out_put;
@@ -510,32 +837,56 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 	}
 
 	if (job->byte_size != ctx->byte_size || job->byte_offset != 0) {
-		ret = map_user_sg(adev, job->user_ptr + (u64)job->byte_offset,
-				  (size_t)job->byte_size, dir, FOLL_WRITE, &tmp_map);
+		ret = reserve_pin_quota(afp, job->byte_size);
 		if (ret < 0)
 			goto out_put;
+		ret = map_user_sg(adev, job->user_ptr + (u64)job->byte_offset,
+				  (size_t)job->byte_size, dir,
+				  (dir == DMA_TO_DEVICE) ? 0 : FOLL_WRITE, &tmp_map);
+		if (ret < 0) {
+			release_pin_quota(afp, adev, job->byte_size);
+			goto out_put;
+		}
 		map = &tmp_map;
+		sync_dir = dir;
 		used_tmp = true;
 	} else {
+		unsigned int i;
+
 		map = &ctx->map;
+		sync_dir = ctx->dir;
+		for (i = 0; i < map->nr_descs; i++)
+			desc_at(map->desc_pages, i)->status = 0;
+		dma_wmb();
 	}
 
-	use_poll = force_poll ||
-		   (!force_irq && aries_poll_dma_threshold > 0 &&
-		    job->byte_size <= (u64)aries_poll_dma_threshold);
+	/* Only allow polled DMA up to aries_poll_dma_threshold */
+	use_poll = !force_irq && aries_poll_dma_threshold > 0 &&
+		   map->mapped_bytes <= (u64)aries_poll_dma_threshold &&
+		   (force_poll || map->mapped_bytes <= (u64)aries_poll_dma_threshold);
 
-	dma_sync_sg_for_device(&adev->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, dir);
+	dma_sync_sg_for_device(&adev->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, sync_dir);
 	if (dir == DMA_FROM_DEVICE) {
-		ret = dma_submit(adev, (dma_addr_t)job->phy_addr, map->descs_daddr,
-				 (size_t)job->byte_size, dir, true, use_poll, poll_timeout_us);
+		ret = dma_submit(adev, (dma_addr_t)job->phy_addr, map->first_desc_daddr,
+				 (u32)map->mapped_bytes, dir, true, use_poll,
+				 poll_timeout_us, &stop_failed);
 	} else {
-		ret = dma_submit(adev, map->descs_daddr, (dma_addr_t)job->phy_addr,
-				 (size_t)job->byte_size, dir, true, use_poll, poll_timeout_us);
+		ret = dma_submit(adev, map->first_desc_daddr, (dma_addr_t)job->phy_addr,
+				 (u32)map->mapped_bytes, dir, true, use_poll,
+				 poll_timeout_us, &stop_failed);
 	}
-	dma_sync_sg_for_cpu(&adev->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, dir);
+	if (!stop_failed)
+		dma_sync_sg_for_cpu(&adev->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, sync_dir);
 
-	if (used_tmp)
-		unmap_user_sg(adev->pdev, dir, &tmp_map);
+	if (used_tmp) {
+		release_pin_quota(afp, adev, job->byte_size);
+		if (stop_failed)
+			quarantine_mapping(adev, &tmp_map);
+		else
+			unmap_user_sg(&tmp_map);
+	} else if (stop_failed) {
+		ctx->quarantined = true;
+	}
 
 out_put:
 	atomic_set(&ctx->busy, 0);
@@ -543,33 +894,51 @@ out_put:
 	return ret < 0 ? (int)ret : 0;
 }
 
-ssize_t aries_dma_direct_rw(struct aries_open_dev *adev, char __user *buf, size_t count,
+ssize_t aries_dma_direct_rw(struct aries_open_file *afp, char __user *buf, size_t count,
 			    loff_t off, enum dma_data_direction dir)
 {
+	struct aries_open_dev *adev = afp->adev;
 	struct aries_sg_mapping map;
 	bool use_poll;
+	bool stop_failed = false;
 	ssize_t ret;
 
-	if ((off >= (loff_t)ARIES_L2SRAM0_START && off < (loff_t)ARIES_L2SRAM0_END) ||
-	    (off >= (loff_t)ARIES_L2SRAM1_START && off < (loff_t)ARIES_L2SRAM1_END))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
+	if (atomic_read(&adev->dma_dead))
+		return -EIO;
+	if (off < 0 || is_l2sram_overlap((u64)off, (u64)count))
 		return -EINVAL;
 
-	ret = map_user_sg(adev, (u64)(uintptr_t)buf, count, dir,
-			  dir == DMA_FROM_DEVICE ? FOLL_WRITE : 0, &map);
+	ret = reserve_pin_quota(afp, (u64)count);
 	if (ret < 0)
 		return ret;
 
-	use_poll = (aries_poll_dma_threshold > 0 && count <= aries_poll_dma_threshold);
+	ret = map_user_sg(adev, (u64)(uintptr_t)buf, count, dir,
+			  dir == DMA_FROM_DEVICE ? FOLL_WRITE : 0, &map);
+	if (ret < 0) {
+		release_pin_quota(afp, adev, (u64)count);
+		return ret;
+	}
+
+	use_poll = (aries_poll_dma_threshold > 0 && map.mapped_bytes <= (u64)aries_poll_dma_threshold);
 
 	dma_sync_sg_for_device(&adev->pdev->dev, map.sgt.sgl, (int)map.sgt.nents, dir);
 	if (dir == DMA_FROM_DEVICE)
-		ret = dma_submit(adev, (dma_addr_t)off, map.descs_daddr, count, dir, true,
-				 use_poll, ARIES_DMA_DEFAULT_POLL_US);
+		ret = dma_submit(adev, (dma_addr_t)off, map.first_desc_daddr,
+				 (u32)map.mapped_bytes, dir, true, use_poll,
+				 ARIES_DMA_DEFAULT_POLL_US, &stop_failed);
 	else
-		ret = dma_submit(adev, map.descs_daddr, (dma_addr_t)off, count, dir, true,
-				 use_poll, ARIES_DMA_DEFAULT_POLL_US);
-	dma_sync_sg_for_cpu(&adev->pdev->dev, map.sgt.sgl, (int)map.sgt.nents, dir);
+		ret = dma_submit(adev, map.first_desc_daddr, (dma_addr_t)off,
+				 (u32)map.mapped_bytes, dir, true, use_poll,
+				 ARIES_DMA_DEFAULT_POLL_US, &stop_failed);
 
-	unmap_user_sg(adev->pdev, dir, &map);
+	release_pin_quota(afp, adev, (u64)count);
+	if (stop_failed) {
+		quarantine_mapping(adev, &map);
+	} else {
+		dma_sync_sg_for_cpu(&adev->pdev->dev, map.sgt.sgl, (int)map.sgt.nents, dir);
+		unmap_user_sg(&map);
+	}
 	return ret;
 }

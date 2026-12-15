@@ -14,15 +14,18 @@
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/dma-direction.h>
+#include <linux/fs.h>
 #include <linux/hwmon.h>
 #include <linux/kobject.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/mm_types.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/rbtree.h>
 #include <linux/rcupdate.h>
 #include <linux/rhashtable.h>
+#include <linux/rwsem.h>
 #include <linux/scatterlist.h>
 #include <linux/types.h>
 #include <linux/wait.h>
@@ -37,13 +40,16 @@
 /* PCIe Vendor / Device IDs */
 #define ARIES_PCI_VID_MOBILINT 0x209F
 #define ARIES_PCI_DID_ARIES    0x0000
-#define ARIES_PCI_VID_PLDA     0x1556
-#define ARIES_PCI_DID_PLDA     0x1111
 
 /* PCIe BAR indices */
 #define ARIES_BAR_DMA          0
 #define ARIES_BAR_REG          2
 #define ARIES_BAR_INTERNAL     4
+
+/* Minimum required BAR lengths */
+#define ARIES_BAR0_MIN_LEN     0x500ULL
+#define ARIES_BAR2_MIN_LEN     (ARIES_NPU_REG_BAR_OFF + (ARIES_NPU_REG_END - ARIES_NPU_REG_START))
+#define ARIES_BAR4_MIN_LEN     (ARIES_INTERNAL_END - ARIES_INTERNAL_START)
 
 /* Device physical address windows */
 #define ARIES_SYS_REG_START        0x010000000ULL
@@ -66,6 +72,12 @@
 #define ARIES_DRAM_BASE_ADDR       0x800000000ULL
 #define ARIES_DRAM_BANK_SIZE       0x100000000ULL /* 4 GiB per bank */
 #define ARIES_MAX_DDR_BANKS        8
+
+/* DMA pinning & polling safety limits */
+#define ARIES_DMA_MAX_XFER_DEFAULT (256ULL * 1024ULL * 1024ULL)
+#define ARIES_DMA_MAX_XFER_HARD    (1024ULL * 1024ULL * 1024ULL)
+#define ARIES_DMA_MAX_FD_PINNED    (1024ULL * 1024ULL * 1024ULL)
+#define ARIES_DMA_MAX_POLL_US      100000U
 
 /* System monitor / firmware register physical addresses */
 #define ARIES_REG_CLK_GATE_TOP     0x010302014ULL
@@ -164,24 +176,40 @@ struct aries_dma_sg_desc {
 	__le32 dst_h;
 };
 
+struct aries_dma_desc_page {
+	struct aries_dma_sg_desc *descs;
+	dma_addr_t daddr;
+};
+
 struct aries_sg_mapping {
 	struct sg_table sgt;
 	struct page **pages;
-	struct aries_dma_sg_desc *descs;
-	dma_addr_t descs_daddr;
-	size_t descs_size;
+	struct aries_dma_desc_page *desc_pages;
+	unsigned int nr_desc_pages;
+	unsigned int nr_descs;
+	dma_addr_t first_desc_daddr;
 	unsigned int nr_pages;
+	u64 mapped_bytes;
+	enum dma_data_direction dir;
+	struct mm_struct *mm;
+	struct pci_dev *pdev;
+	struct list_head graveyard_node;
 };
+
+struct aries_open_dev;
+struct aries_open_file;
 
 struct aries_dma_ctx {
 	u64 user_ptr;
 	u64 byte_size;
 	struct aries_sg_mapping map;
 	struct rhash_head node;
-	struct pci_dev *pdev;
+	struct aries_open_dev *adev;
+	struct aries_open_file *owner;
 	struct kref refcount;
 	enum dma_data_direction dir;
 	atomic_t busy;
+	bool quarantined;
 	struct rcu_head rcu;
 };
 
@@ -211,23 +239,26 @@ struct aries_ddr_bank {
 };
 
 struct aries_ddr_alloc_blk {
+	u64 id;
 	u64 addr;
 	u64 size;
 	struct rhash_head node;
 	struct aries_ddr_bank *bank;
+	struct aries_ddr_free_blk *spare_fblk;
 };
 
 struct aries_ddr_mgr {
 	struct mutex lock;
 	struct aries_ddr_bank banks[ARIES_MAX_DDR_BANKS];
 	int num_banks;
+	atomic64_t next_id;
 };
 
 struct aries_proc_ctx {
 	pid_t pid;
 	atomic_t refcount;
 	atomic_t infer_count;
-	u64 mem_used;
+	atomic64_t mem_used;
 	struct rhash_head node;
 };
 
@@ -239,8 +270,6 @@ struct aries_snapshot_buf {
 	struct process_info *entries;
 };
 
-struct aries_open_dev;
-
 struct aries_open_file {
 	struct aries_open_dev *adev;
 	bool monitor_mode;
@@ -250,6 +279,7 @@ struct aries_open_file {
 	struct rhashtable dma_ctxs;
 	bool ddr_ht_init;
 	bool dma_ht_init;
+	atomic64_t pinned_bytes;
 };
 
 struct aries_core_slot {
@@ -287,36 +317,50 @@ struct aries_cluster_sysfs {
 	struct kobject kobj;
 };
 
+struct aries_dma_irq_ctx {
+	struct aries_open_dev *adev;
+	u32 bit_mask;
+};
+
 struct aries_open_dev {
 	struct pci_dev *pdev;
 	struct cdev cdev;
-	struct device *chardev;
+	struct device dev;
 	struct device *hwmon_dev;
 	struct kobject npu_kobj;
 	struct aries_cluster_sysfs *clusters;
+	struct rw_semaphore io_sem;
+	struct address_space *mmap_mapping;
 
 	void __iomem *bar_dma;
 	void __iomem *bar_reg;
 	void __iomem *bar_internal;
+	bool bars_requested[6];
+	bool pci_enabled;
 
 	int index;
 	int irq_vectors;
 	bool irq_requested[32];
+	struct aries_dma_irq_ctx dma_irq_ctxs[32];
 	enum aries_signal_mode signal_mode;
 	bool fw_pre_1_2_4;
 	u32 npu_done_prev;
 	u32 imask_saved;
 	atomic_t removing;
+	atomic_t dma_dead;
 
 	struct aries_driver_info info;
 	struct mutex dev_lock;
 	atomic_t active_fds;
 
-	/* DMA channels */
+	/* DMA channels & quarantine graveyard */
 	atomic_t tx_rr;
 	atomic_t rx_rr;
 	struct aries_dma_chan_state dma_chans[ARIES_DMA_CHAN_MAX];
 	unsigned int dma_max_seg;
+	atomic64_t total_pinned_bytes;
+	struct mutex graveyard_lock;
+	struct list_head dma_graveyard;
 
 	/* Compute cores and timing ring buffer */
 	struct aries_core_mgr cores;
@@ -327,17 +371,23 @@ struct aries_open_dev {
 	/* NPU DDR memory allocator and process registry */
 	struct aries_ddr_mgr ddr;
 	struct rhashtable proc_table;
+	bool proc_ht_init;
 	int proc_count;
 };
 
 /* Module parameters (aries_main.c) */
 extern unsigned int aries_poll_dma_threshold;
 extern unsigned int aries_msi_vectors_req;
+extern unsigned long aries_max_dma_bytes;
 
 /* Shared rhashtable parameter descriptors */
 extern const struct rhashtable_params aries_ddr_rht_params;
 extern const struct rhashtable_params aries_dma_rht_params;
 extern const struct rhashtable_params aries_proc_rht_params;
+
+/* Device lifetime helpers (aries_main.c) */
+void aries_dev_get(struct aries_open_dev *adev);
+void aries_dev_put(struct aries_open_dev *adev);
 
 /* Inline sequence <-> (cluster, hw_core) helpers */
 static inline int aries_seq_cluster(int seq)
@@ -366,10 +416,13 @@ void aries_dreg_write(struct aries_open_dev *adev, u32 val, enum aries_dma_chan 
 u32 aries_npu_read32(struct aries_open_dev *adev, u64 phys_off);
 void aries_npu_write32(struct aries_open_dev *adev, u32 val, u64 phys_off);
 
+u32 aries_core_read_status(struct aries_open_dev *adev, int cluster, int hw_core);
+u32 aries_core_read_control(struct aries_open_dev *adev, int cluster, int hw_core);
 void aries_core_write_control(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
 void aries_core_write_cmd_in(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
 void aries_core_write_dbg_cfg(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
 u32 aries_core_read_dbg_dep(struct aries_open_dev *adev, int idx, int cluster, int hw_core);
+u32 aries_cluster_read_irq(struct aries_open_dev *adev, int cluster);
 void aries_cluster_write_irq(struct aries_open_dev *adev, int cluster, u32 val);
 
 void aries_hw_set_active(struct aries_open_dev *adev, bool enable);
@@ -399,14 +452,16 @@ int aries_tel_power(struct aries_open_dev *adev, enum aries_power_metric metric,
 
 /* aries_dma.c */
 void aries_dma_init(struct aries_open_dev *adev);
-void aries_dma_abort_all(struct aries_open_dev *adev);
+int aries_dma_stop_all(struct aries_open_dev *adev);
+void aries_dma_wake_all(struct aries_open_dev *adev);
+void aries_dma_drain_graveyard(struct aries_open_dev *adev);
 void aries_dma_irq_notify(struct aries_open_dev *adev, u32 istatus_host);
 int aries_dma_alloc_user(struct aries_open_file *afp, const aries_dma_memory *req);
 int aries_dma_free_user(struct aries_open_file *afp, const aries_dma_memory *req);
 void aries_dma_free_all_user(struct aries_open_file *afp);
 int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 		       bool force_poll, bool force_irq, u32 poll_timeout_us);
-ssize_t aries_dma_direct_rw(struct aries_open_dev *adev, char __user *buf, size_t count,
+ssize_t aries_dma_direct_rw(struct aries_open_file *afp, char __user *buf, size_t count,
 			    loff_t off, enum dma_data_direction dir);
 
 /* aries_mm.c */
@@ -420,6 +475,7 @@ void aries_mm_stats(struct aries_open_dev *adev, u64 *total_bytes, u64 *free_byt
 /* aries_core.c */
 int aries_core_init(struct aries_open_dev *adev);
 void aries_core_destroy(struct aries_open_dev *adev);
+void aries_core_wake_all(struct aries_open_dev *adev);
 void aries_core_irq_notify(struct aries_open_dev *adev);
 long aries_core_lock(struct aries_open_dev *adev,
 		     struct aries_core_selection_with_mode *req,
@@ -435,7 +491,8 @@ long aries_core_post_infer_cq(struct aries_open_dev *adev,
 			      const struct aries_core_selection_with_value *req,
 			      struct aries_open_file *afp);
 long aries_core_wait_done(struct aries_open_dev *adev,
-			  const struct aries_core_selection_with_timeout *req);
+			  const struct aries_core_selection_with_timeout *req,
+			  struct aries_open_file *afp);
 long aries_core_submit_batch(struct aries_open_dev *adev,
 			     struct aries_open_cq_batch *batch,
 			     struct aries_open_file *afp);
@@ -445,11 +502,14 @@ int aries_snapshot_read(struct aries_open_dev *adev, struct aries_open_file *afp
 			struct aries_snapshot_result *out);
 
 /* aries_hwmon.c */
+extern const struct attribute_group *aries_chip_attr_groups[];
 int aries_hwmon_and_sysfs_init(struct aries_open_dev *adev);
 void aries_hwmon_and_sysfs_cleanup(struct aries_open_dev *adev);
 
 /* aries_cdev.c */
-int aries_cdev_setup(struct aries_open_dev *adev, int major, int minor);
-void aries_cdev_teardown(struct aries_open_dev *adev);
+int aries_cdev_init_state(struct aries_open_dev *adev);
+void aries_cdev_destroy_state(struct aries_open_dev *adev);
+int aries_cdev_register(struct aries_open_dev *adev, struct class *cls, int major, int minor);
+void aries_cdev_unregister(struct aries_open_dev *adev);
 
 #endif /* _ARIES_OPEN_H_ */

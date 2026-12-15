@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 # Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
-# Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-14.
+# Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15.
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
@@ -9,7 +9,7 @@ PWD  := $(shell pwd)
 obj-m := aries_open.o
 aries_open-objs := aries_main.o aries_pci.o aries_dma.o aries_mm.o aries_core.o aries_hwmon.o aries_cdev.o
 
-ccflags-y += -Wall -Wextra
+ccflags-y += -Wall
 
 MOD_DIR := $(or $(M),$(PWD))
 ifneq ($(wildcard $(MOD_DIR)/.git),)
