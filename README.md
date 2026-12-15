@@ -69,3 +69,7 @@ On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/
 Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver), Copyright (c) 2019- Mobilint Inc., GPL kernel module.
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Mobilint, Inc. Mobilint and ARIES are trademarks or registered trademarks of Mobilint, Inc.
