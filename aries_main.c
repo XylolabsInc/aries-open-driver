@@ -134,18 +134,27 @@ static int aries_open_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	if (ret < 0)
 		goto err_pci;
 
+	/*
+	 * cdev_device_add() can expose the fops even on failure. Keep opens
+	 * behind the initial clock gate and any late probe rollback.
+	 */
+	down_write(&adev->io_sem);
 	ret = aries_cdev_register(adev, aries_class, aries_major, minor);
 	if (ret < 0)
-		goto err_pci;
+		goto err_publish;
 
 	ret = aries_hwmon_and_sysfs_init(adev);
 	if (ret < 0)
 		goto err_cdev;
 
+	up_write(&adev->io_sem);
 	return 0;
 
 err_cdev:
 	aries_cdev_unregister(adev);
+err_publish:
+	atomic_set(&adev->removing, 1);
+	up_write(&adev->io_sem);
 err_pci:
 	aries_pci_hw_cleanup(adev);
 err_put:

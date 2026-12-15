@@ -110,9 +110,9 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 	}
 	afp->proc = proc;
 
-		if (atomic_inc_return(&adev->active_fds) == 1 &&
-		    atomic_read(&adev->active_mmaps) == 0)
-			aries_hw_set_active(adev, true);
+	if (atomic_inc_return(&adev->active_fds) == 1 &&
+	    atomic_read(&adev->active_mmaps) == 0)
+		aries_hw_set_active(adev, true);
 	adev->info.driver.ref_count.active++;
 	mutex_unlock(&adev->dev_lock);
 
