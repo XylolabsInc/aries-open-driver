@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
  */
 
 #include <linux/delay.h>
@@ -132,7 +132,9 @@ static int dma_chan_stop(struct aries_open_dev *adev, enum aries_dma_chan chan, 
 	bool was_running;
 	int iter = 0;
 
-	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
+	if (!adev->bar_dma || !aries_open_pci_online_fast(adev->pdev))
+		return -ENODEV;
+	if (aborting && !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	orig_ctrl = ioread32(adev->bar_dma +
@@ -548,7 +550,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 
 	*stop_failed_out = false;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
 		return -ENODEV;
 	if (atomic_read(&adev->dma_dead))
 		return -EIO;
@@ -558,7 +560,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 	if (ret < 0)
 		return ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
@@ -700,7 +702,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 			ret = rem;
 			goto out_stop;
 		}
-		if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+		if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
 			ret = -ENODEV;
 			goto out_stop;
 		}
@@ -841,7 +843,7 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 	bool use_poll;
 	ssize_t ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
 		return -ENODEV;
 	if (atomic_read(&adev->dma_dead))
 		return -EIO;
@@ -945,7 +947,7 @@ ssize_t aries_dma_direct_rw(struct aries_open_file *afp, char __user *buf, size_
 	bool stop_failed = false;
 	ssize_t ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
 		return -ENODEV;
 	if (atomic_read(&adev->dma_dead))
 		return -EIO;

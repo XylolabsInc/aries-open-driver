@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
  */
 
 #include <linux/idr.h>
@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/sysfs.h>
 
 #include "aries_compat.h"
 #include "aries_open.h"
@@ -20,7 +21,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Jiyong Youn <01@0101010101.com>");
 MODULE_DESCRIPTION("Open Linux PCIe driver for Mobilint ARIES / MLA100 NPU");
-MODULE_VERSION("1.15.0-open2");
+MODULE_VERSION("1.15.0-open3");
 
 unsigned int aries_poll_dma_threshold = 65536;
 module_param_named(poll_dma_threshold, aries_poll_dma_threshold, uint, 0644);
@@ -36,6 +37,40 @@ unsigned long aries_max_dma_bytes = ARIES_DMA_MAX_XFER_DEFAULT;
 module_param_named(max_dma_bytes, aries_max_dma_bytes, ulong, 0644);
 MODULE_PARM_DESC(max_dma_bytes,
 		 "Max bytes per single DMA allocation/transfer (default 256 MiB, max 1 GiB)");
+
+static int aries_core_wait_poll_us_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int ret;
+
+	(void)kp;
+	ret = kstrtouint(val, 0, &v);
+	if (ret < 0)
+		return ret;
+	if (v > ARIES_CORE_WAIT_POLL_MAX_US)
+		return -EINVAL;
+	WRITE_ONCE(aries_core_wait_poll_us, v);
+	return 0;
+}
+
+static int aries_core_wait_poll_us_get(char *buffer, const struct kernel_param *kp)
+{
+	unsigned int v = READ_ONCE(aries_core_wait_poll_us);
+
+	(void)kp;
+	return sysfs_emit(buffer, "%u\n", v);
+}
+
+static const struct kernel_param_ops aries_core_wait_poll_us_ops = {
+	.set = aries_core_wait_poll_us_set,
+	.get = aries_core_wait_poll_us_get,
+};
+
+unsigned int aries_core_wait_poll_us;
+module_param_cb(core_wait_poll_us, &aries_core_wait_poll_us_ops,
+		&aries_core_wait_poll_us, 0644);
+MODULE_PARM_DESC(core_wait_poll_us,
+		 "Bounded L1-cache busy-poll window in us before sleeping in WAIT_DONE (0..250; default 0)");
 
 static int aries_major;
 static struct class *aries_class;
@@ -194,6 +229,7 @@ static void aries_open_shutdown(struct pci_dev *pdev)
 	aries_dma_wake_all(adev);
 
 	down_write(&adev->io_sem);
+	aries_pci_sync_irqs(adev);
 	if (adev->bar_dma && aries_open_pci_online(pdev)) {
 		iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
 		aries_dma_stop_all(adev);
@@ -216,6 +252,7 @@ static pci_ers_result_t aries_err_detected(struct pci_dev *pdev, pci_channel_sta
 		atomic_set(&adev->removing, 1);
 		aries_core_wake_all(adev);
 		aries_dma_wake_all(adev);
+		aries_pci_sync_irqs(adev);
 	}
 	if (state == pci_channel_io_perm_failure)
 		return PCI_ERS_RESULT_DISCONNECT;
@@ -245,9 +282,11 @@ static void aries_err_resume(struct pci_dev *pdev)
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
 
 	if (adev) {
+		down_write(&adev->io_sem);
 		atomic_set(&adev->removing, 0);
 		atomic_set(&adev->dma_dead, 0);
 		aries_pci_hw_resume(adev);
+		up_write(&adev->io_sem);
 		aries_core_wake_all(adev);
 		aries_dma_wake_all(adev);
 	}

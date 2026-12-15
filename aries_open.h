@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
  */
 
 #ifndef _ARIES_OPEN_H_
@@ -27,6 +27,7 @@
 #include <linux/rhashtable.h>
 #include <linux/rwsem.h>
 #include <linux/scatterlist.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 #include <linux/wait.h>
 
@@ -77,8 +78,9 @@
 #define ARIES_DMA_MAX_XFER_DEFAULT (256ULL * 1024ULL * 1024ULL)
 #define ARIES_DMA_MAX_XFER_HARD    (1024ULL * 1024ULL * 1024ULL)
 #define ARIES_DMA_MAX_FD_PINNED    (1024ULL * 1024ULL * 1024ULL)
-#define ARIES_DMA_MAX_POLL_US      100000U
+#define ARIES_DMA_MAX_POLL_US       100000U
 #define ARIES_CORE_POLL_WAIT_MAX_MS 60000LL
+#define ARIES_CORE_WAIT_POLL_MAX_US 250U
 
 /* System monitor / firmware register physical addresses */
 #define ARIES_REG_CLK_GATE_TOP     0x010302014ULL
@@ -286,6 +288,7 @@ struct aries_open_file {
 struct aries_core_slot {
 	enum aries_core_state state;
 	u64 nr_infers;
+	s64 last_done_ts_us;
 	wait_queue_head_t waitq;
 	struct list_head waiters;
 	struct aries_open_file *owner;
@@ -349,6 +352,7 @@ struct aries_open_dev {
 	int index;
 	int irq_vectors;
 	bool irq_requested[32];
+	bool irq_disabled[32];
 	struct aries_dma_irq_ctx dma_irq_ctxs[32];
 	enum aries_signal_mode signal_mode;
 	bool fw_pre_1_2_4;
@@ -374,6 +378,8 @@ struct aries_open_dev {
 
 	/* Compute cores and timing ring buffer */
 	struct aries_core_mgr cores;
+	spinlock_t done_lock;
+	u32 end_ts_pending_mask;
 	struct mutex ts_lock;
 	struct time_est *ts_ring;
 	int ts_head[ARIES_NUM_ALL_CORES];
@@ -389,6 +395,7 @@ struct aries_open_dev {
 extern unsigned int aries_poll_dma_threshold;
 extern unsigned int aries_msi_vectors_req;
 extern unsigned long aries_max_dma_bytes;
+extern unsigned int aries_core_wait_poll_us;
 
 /* Shared rhashtable parameter descriptors */
 extern const struct rhashtable_params aries_ddr_rht_params;
@@ -414,7 +421,7 @@ static inline int aries_seq_hw_core(int seq)
 
 static inline bool aries_core_is_done(struct aries_open_dev *adev, int seq)
 {
-	return READ_ONCE(adev->cores.slots[seq].state) != ARIES_CORE_RUNNING;
+	return smp_load_acquire(&adev->cores.slots[seq].state) != ARIES_CORE_RUNNING;
 }
 
 /* aries_pci.c */
@@ -438,6 +445,7 @@ void aries_cluster_write_irq(struct aries_open_dev *adev, int cluster, u32 val);
 void aries_hw_set_active(struct aries_open_dev *adev, bool enable);
 int aries_pci_hw_init(struct aries_open_dev *adev);
 void aries_pci_hw_cleanup(struct aries_open_dev *adev);
+void aries_pci_sync_irqs(struct aries_open_dev *adev);
 void aries_pci_hw_suspend(struct aries_open_dev *adev);
 void aries_pci_hw_resume(struct aries_open_dev *adev);
 int aries_pci_mmap_bar(struct aries_open_dev *adev, struct file *filp, struct vm_area_struct *vma);
@@ -488,7 +496,8 @@ void aries_mm_stats(struct aries_open_dev *adev, u64 *total_bytes, u64 *free_byt
 int aries_core_init(struct aries_open_dev *adev);
 void aries_core_destroy(struct aries_open_dev *adev);
 void aries_core_wake_all(struct aries_open_dev *adev);
-void aries_core_irq_notify(struct aries_open_dev *adev);
+int aries_core_irq_notify(struct aries_open_dev *adev);
+void aries_core_flush_ts_locked(struct aries_open_dev *adev);
 long aries_core_lock(struct aries_open_dev *adev,
 		     struct aries_core_selection_with_mode *req,
 		     struct aries_open_file *afp);
