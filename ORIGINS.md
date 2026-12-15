@@ -1,6 +1,6 @@
 # Origins and Provenance
 
-Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 
 `aries-open-driver` is **not** a clean-room implementation. It is derived from Mobilint's public `aries-driver 1.15` Linux kernel module package (`mobilint-aries-driver`, Copyright (c) 2019- Mobilint Inc., GPL kernel module) plus Xylolabs' hardening, `FAST_ABI v1`, IOMMU/DMA safety, and Linux 5.15 to 7.0 compatibility changes. The entire kernel module and its UAPI header remain licensed under `GPL-2.0-only`.
 
