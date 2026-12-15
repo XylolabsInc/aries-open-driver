@@ -405,6 +405,8 @@ static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cm
 	}
 
 	case ARIES_IOC_GET_SIGNAL_TYPE:
+		if (!aries_open_confirm_online(adev))
+			return -ENODEV;
 		return (long)adev->signal_mode;
 	case ARIES_IOC_GET_TEMPERATURE:
 		return aries_tel_temp_bus(adev);
@@ -443,9 +445,13 @@ static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cm
 	case ARIES_IOC_GET_PMIC_ID:
 		return aries_tel_get_extra_pmic(adev);
 	case ARIES_IOC_GET_FD_COUNT:
+		if (!aries_open_confirm_online(adev))
+			return -ENODEV;
 		return atomic_read(&adev->active_fds);
 
 	case ARIES_IOC_GET_MONITOR_INFO:
+		if (!aries_open_confirm_online(adev))
+			return -ENODEV;
 		return handle_get_monitor_info(adev, arg);
 
 	case ARIES_IOC_ALLOC_NPU_DDR: {

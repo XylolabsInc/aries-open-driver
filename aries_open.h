@@ -361,6 +361,7 @@ struct aries_open_dev {
 	atomic_t removing;
 	atomic_t hw_gone;
 	atomic_t irq_storm_count;
+	atomic_t irq_thread_active;
 	atomic_t dma_dead;
 	atomic_t dma_quarantined;
 	bool dma_reset_verified;

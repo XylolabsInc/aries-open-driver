@@ -117,6 +117,8 @@ bool aries_open_confirm_online(struct aries_open_dev *adev)
 
 void aries_pci_rearm_imask(struct aries_open_dev *adev)
 {
+	if (atomic_read(&adev->irq_thread_active) || atomic_read(&adev->irq_storm_count) > 0)
+		return;
 	if (adev->bar_dma && !atomic_read(&adev->removing) &&
 	    !atomic_read(&adev->hw_gone) && aries_open_pci_online(adev->pdev)) {
 		u32 mask = adev->imask_saved ? adev->imask_saved : ARIES_IMASK_HOST_ACTIVE;
@@ -635,7 +637,7 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 	int loops;
 
 	(void)irq;
-	if (!aries_open_dev_online_fast(adev))
+	if (!aries_open_dev_online_fast(adev) || atomic_read(&adev->irq_thread_active))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -679,8 +681,10 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 	}
 
 	/* Escalate persistent/storming sources to preemptible IRQ thread with IMASK_HOST=0 */
-	if (status & ARIES_IMASK_HOST_ACTIVE)
+	if (status & ARIES_IMASK_HOST_ACTIVE) {
+		atomic_set(&adev->irq_thread_active, 1);
 		return IRQ_WAKE_THREAD;
+	}
 
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
 
@@ -708,6 +712,7 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 	if (status != ARIES_INVALID_MMIO_VAL && (status & ARIES_IMASK_HOST_ACTIVE) &&
 	    !atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone)) {
 		aries_breg_write(adev, 0, ARIES_BREG_IMASK_HOST);
+		atomic_set(&adev->irq_thread_active, 1);
 		return IRQ_WAKE_THREAD;
 	}
 
@@ -724,11 +729,11 @@ static irqreturn_t aries_irq_single_thread(int irq, void *data)
 
 	(void)irq;
 	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
-		return IRQ_HANDLED;
+		goto out_clear;
 
 	for (loops = 0; loops < ARIES_IRQ_THREAD_BUDGET; loops++) {
 		if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
-			return IRQ_HANDLED;
+			goto out_clear;
 		status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
 		if (status == ARIES_INVALID_MMIO_VAL) {
 			mmio_dead = true;
@@ -747,23 +752,21 @@ static irqreturn_t aries_irq_single_thread(int irq, void *data)
 	}
 
 	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
-		return IRQ_HANDLED;
+		goto out_clear;
 
 	if (mmio_dead) {
 		if (!aries_open_confirm_online(adev))
-			return IRQ_HANDLED;
-		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
-		return IRQ_HANDLED;
+			goto out_clear;
+		goto out_unmask;
 	}
 
 	/* Re-read after final drain pass before applying storm backoff */
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
 	if (status != ARIES_INVALID_MMIO_VAL && (status & ARIES_IMASK_HOST_ACTIVE)) {
 		unsigned int count = (unsigned int)atomic_inc_return(&adev->irq_storm_count);
-		unsigned int shift = min_t(unsigned int, count - 1U, 4U);
+		unsigned int shift = min_t(unsigned int, count - 1U, 5U);
 		unsigned int backoff_ms = min_t(unsigned int, 5U << shift,
 						ARIES_IRQ_STORM_MAX_BACKOFF_MS);
-
 		unsigned int rem;
 
 		dev_warn_ratelimited(&adev->pdev->dev,
@@ -774,29 +777,30 @@ static irqreturn_t aries_irq_single_thread(int irq, void *data)
 			unsigned int step = min(rem, 10U);
 
 			if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
-				return IRQ_HANDLED;
+				goto out_clear;
 			msleep(step);
 			rem -= step;
 		}
 		if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
-			return IRQ_HANDLED;
-		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
-		return IRQ_HANDLED;
+			goto out_clear;
+		goto out_unmask;
 	}
 
 	atomic_set(&adev->irq_storm_count, 0);
-	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
-	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
-	if (status != ARIES_INVALID_MMIO_VAL && (status & ARIES_IMASK_HOST_ACTIVE) &&
-	    !atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone)) {
-		status &= ARIES_IMASK_HOST_ACTIVE;
-		aries_breg_write(adev, status, ARIES_BREG_ISTATUS_HOST);
-		if (status & ARIES_IMASK_HOST_DMA)
-			aries_dma_irq_notify(adev, status);
-		if (status & BIT(24))
-			aries_core_irq_notify(adev);
-	}
 
+out_unmask:
+	/*
+	 * Release thread ownership before unmasking IMASK_HOST so aries_irq_single()
+	 * exclusively handles any new edge latched across the 0 -> ACTIVE transition
+	 * without dual-CPU ISTATUS_HOST races.
+	 */
+	atomic_set(&adev->irq_thread_active, 0);
+	smp_wmb();
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
+	return IRQ_HANDLED;
+
+out_clear:
+	atomic_set(&adev->irq_thread_active, 0);
 	return IRQ_HANDLED;
 }
 
@@ -1293,8 +1297,10 @@ void aries_pci_hw_resume(struct aries_open_dev *adev)
 		return;
 	}
 
-	/* Keep interrupts masked while resyncing toggle state and clearing removing (m1) */
+	/* Keep interrupts masked and W1C stale status before clearing removing (m1) */
 	iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
+	iowrite32(ARIES_IMASK_HOST_ACTIVE,
+		  adev->bar_dma + (size_t)ARIES_BREG_ISTATUS_HOST * 4);
 
 	spin_lock_irqsave(&adev->done_lock, flags);
 	toggle = ioread32(adev->bar_reg +
@@ -1304,6 +1310,7 @@ void aries_pci_hw_resume(struct aries_open_dev *adev)
 		adev->npu_done_prev = toggle;
 	atomic_set(&adev->hw_gone, 0);
 	atomic_set(&adev->irq_storm_count, 0);
+	atomic_set(&adev->irq_thread_active, 0);
 	atomic_set(&adev->removing, 0);
 	spin_unlock_irqrestore(&adev->done_lock, flags);
 
