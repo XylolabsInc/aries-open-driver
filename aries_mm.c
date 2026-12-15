@@ -2,9 +2,9 @@
 /*
  * Mobilint ARIES Open Linux PCIe Driver - On-Card NPU DDR Allocator
  *
- * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-15.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
  *
  * Dual red-black tree free-list allocator (by address for O(log N) coalescing
  * and fixed-address requests; by size for best-fit allocation) with per-FD

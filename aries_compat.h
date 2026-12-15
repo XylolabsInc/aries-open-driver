@@ -2,7 +2,7 @@
 /*
  * Mobilint ARIES Open Linux PCIe Driver - Kernel Version Compatibility Helpers
  *
- * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  */
 
 #ifndef _ARIES_COMPAT_H_
