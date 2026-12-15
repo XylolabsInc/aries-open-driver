@@ -11,6 +11,9 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/highmem.h>
+#include <linux/hwmon.h>
+#include <linux/io.h>
+#include <linux/kobject.h>
 #include <linux/mm.h>
 #include <linux/pci.h>
 #include <linux/scatterlist.h>
@@ -29,23 +32,17 @@
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0)
 #define ARIES_OPEN_DEVNODE_DEV const struct device
+#define ARIES_KOBJ_TYPE_ARG(kt) (kt)
 #else
 #define ARIES_OPEN_DEVNODE_DEV struct device
+#define ARIES_KOBJ_TYPE_ARG(kt) ((struct kobj_type *)(kt))
 #endif
 
-static inline void __iomem *aries_open_iomap_bar(struct pci_dev *pdev, int bar,
-						 const char *name)
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-	return pcim_iomap_region(pdev, bar, name);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+#define ARIES_HWMON_INFO_PTR(info) (info)
 #else
-	int ret = pcim_iomap_regions(pdev, BIT(bar), name);
-
-	if (ret < 0)
-		return IOMEM_ERR_PTR(ret);
-	return pcim_iomap_table(pdev)[bar];
+#define ARIES_HWMON_INFO_PTR(info) ((const struct hwmon_channel_info **)(info))
 #endif
-}
 
 static inline unsigned int aries_open_max_dma_segment(struct pci_dev *pdev)
 {

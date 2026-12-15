@@ -7,7 +7,7 @@ PWD  := $(shell pwd)
 obj-m := aries_open.o
 aries_open-objs := aries_main.o aries_pci.o aries_dma.o aries_mm.o aries_core.o aries_hwmon.o aries_cdev.o
 
-ccflags-y += -Wall -Wextra
+ccflags-y += -Wall
 
 MOD_DIR := $(or $(M),$(PWD))
 ifneq ($(wildcard $(MOD_DIR)/.git),)

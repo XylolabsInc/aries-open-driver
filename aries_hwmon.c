@@ -13,6 +13,7 @@
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 
+#include "aries_compat.h"
 #include "aries_open.h"
 
 /* ---------------- Linux hwmon interface ---------------- */
@@ -76,7 +77,7 @@ static int aries_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
 	int raw;
 
-	if (!adev)
+	if (!adev || atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	switch (type) {
@@ -90,8 +91,8 @@ static int aries_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 		case 3: raw = aries_tel_temp_pcie(adev); break;
 		default: return -EOPNOTSUPP;
 		}
-		if (raw < -128)
-			return raw;
+		if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+			return -ENODEV;
 		*val = (long)raw * 1000L; /* millidegrees Celsius */
 		return 0;
 	case hwmon_in:
@@ -193,7 +194,7 @@ static const struct hwmon_ops aries_hwmon_ops = {
 
 static const struct hwmon_chip_info aries_hwmon_chip = {
 	.ops = &aries_hwmon_ops,
-	.info = aries_hwmon_info,
+	.info = ARIES_HWMON_INFO_PTR(aries_hwmon_info),
 };
 
 /* ---------------- Device sysfs attributes ---------------- */
@@ -237,36 +238,48 @@ static DEVICE_ATTR_RO(dram_capacity);
 static ssize_t power_total_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
+	int val = aries_tel_power(adev, ARIES_PWR_MW, false);
 
 	(void)attr;
-	return sysfs_emit(buf, "%d\n", aries_tel_power(adev, ARIES_PWR_MW, false));
+	if (val < 0)
+		return val;
+	return sysfs_emit(buf, "%d\n", val);
 }
 static DEVICE_ATTR_RO(power_total);
 
 static ssize_t power_npu_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
+	int val = aries_tel_power(adev, ARIES_PWR_MW, true);
 
 	(void)attr;
-	return sysfs_emit(buf, "%d\n", aries_tel_power(adev, ARIES_PWR_MW, true));
+	if (val < 0)
+		return val;
+	return sysfs_emit(buf, "%d\n", val);
 }
 static DEVICE_ATTR_RO(power_npu);
 
 static ssize_t clock_npu_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
+	int val = aries_tel_clock_npu(adev);
 
 	(void)attr;
-	return sysfs_emit(buf, "%d\n", aries_tel_clock_npu(adev));
+	if (val < 0)
+		return val;
+	return sysfs_emit(buf, "%d\n", val);
 }
 static DEVICE_ATTR_RO(clock_npu);
 
 static ssize_t clock_bus_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
+	int val = aries_tel_clock_noc(adev);
 
 	(void)attr;
-	return sysfs_emit(buf, "%d\n", aries_tel_clock_noc(adev));
+	if (val < 0)
+		return val;
+	return sysfs_emit(buf, "%d\n", val);
 }
 static DEVICE_ATTR_RO(clock_bus);
 
@@ -275,6 +288,8 @@ static ssize_t temperature_show(struct device *dev, struct device_attribute *att
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
 
 	(void)attr;
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
 	return sysfs_emit(buf, "%d\n", aries_tel_temp_bus(adev));
 }
 static DEVICE_ATTR_RO(temperature);
@@ -284,6 +299,8 @@ static ssize_t version_show(struct device *dev, struct device_attribute *attr, c
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
 
 	(void)attr;
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
 	return sysfs_emit(buf, "%u\n", aries_tel_fw_version(adev));
 }
 static DEVICE_ATTR_RO(version);
@@ -293,6 +310,8 @@ static ssize_t crc_show(struct device *dev, struct device_attribute *attr, char 
 	struct aries_open_dev *adev = dev_get_drvdata(dev);
 
 	(void)attr;
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
 	return sysfs_emit(buf, "%u\n", aries_tel_fw_crc(adev));
 }
 static DEVICE_ATTR_RO(crc);
@@ -323,6 +342,11 @@ static struct attribute *aries_chip_attrs[] = {
 
 static const struct attribute_group aries_chip_attr_group = {
 	.attrs = aries_chip_attrs,
+};
+
+const struct attribute_group *aries_chip_attr_groups[] = {
+	&aries_chip_attr_group,
+	NULL
 };
 
 /* ---------------- Cluster / Core kobject hierarchy ---------------- */
@@ -371,22 +395,19 @@ int aries_hwmon_and_sysfs_init(struct aries_open_dev *adev)
 {
 	int cl, idx, ret;
 
-	ret = sysfs_create_group(&adev->chardev->kobj, &aries_chip_attr_group);
-	if (ret < 0)
-		return ret;
-
-	adev->hwmon_dev = devm_hwmon_device_register_with_info(&adev->pdev->dev,
-							       ARIES_OPEN_DRIVER_NAME,
-							       adev, &aries_hwmon_chip, NULL);
+	adev->hwmon_dev = hwmon_device_register_with_info(&adev->pdev->dev,
+							  ARIES_OPEN_DRIVER_NAME,
+							  adev, &aries_hwmon_chip, NULL);
 	if (IS_ERR(adev->hwmon_dev)) {
 		dev_warn(&adev->pdev->dev, "hwmon registration failed: %ld\n",
 			 PTR_ERR(adev->hwmon_dev));
 		adev->hwmon_dev = NULL;
 	}
 
-	ret = kobject_init_and_add(&adev->npu_kobj, &aries_ktype, &adev->chardev->kobj, "npus");
+	ret = kobject_init_and_add(&adev->npu_kobj, ARIES_KOBJ_TYPE_ARG(&aries_ktype),
+				   &adev->dev.kobj, "npus");
 	if (ret < 0)
-		goto err_group;
+		goto err_hwmon;
 
 	adev->clusters = kcalloc(ARIES_NUM_CLUSTERS, sizeof(*adev->clusters), GFP_KERNEL);
 	if (!adev->clusters) {
@@ -397,7 +418,8 @@ int aries_hwmon_and_sysfs_init(struct aries_open_dev *adev)
 	for (cl = 0; cl < ARIES_NUM_CLUSTERS; cl++) {
 		static const int hw_ids[ARIES_NUM_CORES] = { 8, 0, 1, 2, 3 };
 
-		ret = kobject_init_and_add(&adev->clusters[cl].kobj, &aries_ktype,
+		ret = kobject_init_and_add(&adev->clusters[cl].kobj,
+					   ARIES_KOBJ_TYPE_ARG(&aries_ktype),
 					   &adev->npu_kobj, "cluster_%d", cl);
 		if (ret < 0)
 			goto err_clusters;
@@ -416,7 +438,8 @@ int aries_hwmon_and_sysfs_init(struct aries_open_dev *adev)
 			cs->hw_core_id = hw_ids[idx];
 			cs->slot = &adev->cores.slots[cl * ARIES_NUM_CORES + idx];
 
-			ret = kobject_init_and_add(&cs->kobj, &aries_ktype,
+			ret = kobject_init_and_add(&cs->kobj,
+						   ARIES_KOBJ_TYPE_ARG(&aries_ktype),
 						   &adev->clusters[cl].kobj,
 						   "core_%d", cs->hw_core_id);
 			if (ret < 0)
@@ -435,14 +458,22 @@ err_clusters:
 	return ret;
 err_npu_kobj:
 	kobject_put(&adev->npu_kobj);
-err_group:
-	sysfs_remove_group(&adev->chardev->kobj, &aries_chip_attr_group);
+err_hwmon:
+	if (adev->hwmon_dev) {
+		hwmon_device_unregister(adev->hwmon_dev);
+		adev->hwmon_dev = NULL;
+	}
 	return ret;
 }
 
 void aries_hwmon_and_sysfs_cleanup(struct aries_open_dev *adev)
 {
 	int cl, idx;
+
+	if (adev->hwmon_dev) {
+		hwmon_device_unregister(adev->hwmon_dev);
+		adev->hwmon_dev = NULL;
+	}
 
 	if (adev->clusters) {
 		for (cl = 0; cl < ARIES_NUM_CLUSTERS; cl++) {
@@ -467,7 +498,4 @@ void aries_hwmon_and_sysfs_cleanup(struct aries_open_dev *adev)
 
 	if (adev->npu_kobj.state_initialized)
 		kobject_put(&adev->npu_kobj);
-
-	if (adev->chardev)
-		sysfs_remove_group(&adev->chardev->kobj, &aries_chip_attr_group);
 }

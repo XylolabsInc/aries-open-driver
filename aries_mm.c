@@ -28,10 +28,13 @@ static inline u64 align_up_u64(u64 val, u64 align)
 	return (val + (align - 1)) & ~(align - 1);
 }
 
-static void mm_tree_insert(struct aries_mm_tree *tree, struct aries_mm_node *node)
+static int mm_tree_insert(struct aries_mm_tree *tree, struct aries_mm_node *node)
 {
 	struct rb_node **link = &tree->root.rb_node;
 	struct rb_node *parent = NULL;
+
+	RB_CLEAR_NODE(&node->rb);
+	INIT_LIST_HEAD(&node->dup_list);
 
 	while (*link) {
 		struct aries_mm_node *cur = rb_entry(*link, struct aries_mm_node, rb);
@@ -43,16 +46,16 @@ static void mm_tree_insert(struct aries_mm_tree *tree, struct aries_mm_node *nod
 			link = &(*link)->rb_right;
 		} else if (tree->allow_dups) {
 			list_add_tail(&node->dup_list, &cur->dup_list);
-			RB_CLEAR_NODE(&node->rb);
-			return;
+			return 0;
 		} else {
-			return;
+			WARN_ON_ONCE(1);
+			return -EEXIST;
 		}
 	}
 
 	rb_link_node(&node->rb, parent, link);
 	rb_insert_color(&node->rb, &tree->root);
-	INIT_LIST_HEAD(&node->dup_list);
+	return 0;
 }
 
 static void mm_tree_delete(struct aries_mm_tree *tree, struct aries_mm_node *node)
@@ -140,6 +143,7 @@ int aries_mm_init(struct aries_open_dev *adev)
 	int banks, i;
 
 	mutex_init(&adev->ddr.lock);
+	atomic64_set(&adev->ddr.next_id, 0);
 	banks = (1 << (adev->info.card.dram_type + 1)) / 4;
 	if (banks <= 0)
 		banks = 1;
@@ -178,6 +182,9 @@ void aries_mm_destroy(struct aries_open_dev *adev)
 {
 	int i;
 
+	if (adev->ddr.num_banks == 0)
+		return;
+
 	mutex_lock(&adev->ddr.lock);
 	for (i = 0; i < adev->ddr.num_banks; i++) {
 		struct aries_ddr_bank *bank = &adev->ddr.banks[i];
@@ -199,6 +206,17 @@ void aries_mm_destroy(struct aries_open_dev *adev)
 	mutex_destroy(&adev->ddr.lock);
 }
 
+static struct aries_ddr_free_blk *take_spare_fblk(struct aries_ddr_alloc_blk *ablk)
+{
+	struct aries_ddr_free_blk *fblk = ablk->spare_fblk;
+
+	if (fblk) {
+		ablk->spare_fblk = NULL;
+		return fblk;
+	}
+	return kmalloc(sizeof(*fblk), GFP_KERNEL);
+}
+
 static void ddr_release_block_locked(struct aries_open_dev *adev,
 				     struct aries_open_file *afp,
 				     struct aries_ddr_alloc_blk *ablk)
@@ -207,15 +225,17 @@ static void ddr_release_block_locked(struct aries_open_dev *adev,
 	struct aries_ddr_free_blk *next_blk, *prev_blk, *cur_blk;
 
 	if (RB_EMPTY_ROOT(&bank->addr_tree.root)) {
-		cur_blk = kmalloc(sizeof(*cur_blk), GFP_KERNEL);
+		cur_blk = take_spare_fblk(ablk);
 		if (!cur_blk) {
 			dev_err(&adev->pdev->dev, "ddr free: OOM coalescing empty tree\n");
 			return;
 		}
 		cur_blk->by_addr.key = ablk->addr;
 		cur_blk->by_size.key = ablk->size;
-		mm_tree_insert(&bank->addr_tree, &cur_blk->by_addr);
-		mm_tree_insert(&bank->size_tree, &cur_blk->by_size);
+		if (mm_tree_insert(&bank->addr_tree, &cur_blk->by_addr) == 0)
+			mm_tree_insert(&bank->size_tree, &cur_blk->by_size);
+		else
+			kfree(cur_blk);
 	} else {
 		next_blk = blk_from_addr(mm_tree_lower_bound(&bank->addr_tree, ablk->addr));
 		if (next_blk) {
@@ -225,14 +245,17 @@ static void ddr_release_block_locked(struct aries_open_dev *adev,
 				next_blk->by_size.key += ablk->size;
 				cur_blk = next_blk;
 			} else {
-				cur_blk = kmalloc(sizeof(*cur_blk), GFP_KERNEL);
+				cur_blk = take_spare_fblk(ablk);
 				if (!cur_blk) {
 					dev_err(&adev->pdev->dev, "ddr free: OOM inserting block\n");
 					return;
 				}
 				cur_blk->by_addr.key = ablk->addr;
 				cur_blk->by_size.key = ablk->size;
-				mm_tree_insert(&bank->addr_tree, &cur_blk->by_addr);
+				if (mm_tree_insert(&bank->addr_tree, &cur_blk->by_addr) < 0) {
+					kfree(cur_blk);
+					return;
+				}
 			}
 
 			prev_blk = blk_from_addr(mm_tree_prev(&cur_blk->by_addr));
@@ -254,22 +277,24 @@ static void ddr_release_block_locked(struct aries_open_dev *adev,
 				prev_blk->by_size.key += ablk->size;
 				mm_tree_insert(&bank->size_tree, &prev_blk->by_size);
 			} else {
-				cur_blk = kmalloc(sizeof(*cur_blk), GFP_KERNEL);
+				cur_blk = take_spare_fblk(ablk);
 				if (!cur_blk) {
 					dev_err(&adev->pdev->dev, "ddr free: OOM appending block\n");
 					return;
 				}
 				cur_blk->by_addr.key = ablk->addr;
 				cur_blk->by_size.key = ablk->size;
-				mm_tree_insert(&bank->addr_tree, &cur_blk->by_addr);
-				mm_tree_insert(&bank->size_tree, &cur_blk->by_size);
+				if (mm_tree_insert(&bank->addr_tree, &cur_blk->by_addr) == 0)
+					mm_tree_insert(&bank->size_tree, &cur_blk->by_size);
+				else
+					kfree(cur_blk);
 			}
 		}
 	}
 
 	bank->avail += ablk->size;
-	if (afp->proc && afp->proc->mem_used >= ablk->size)
-		afp->proc->mem_used -= ablk->size;
+	if (afp->proc)
+		atomic64_sub((s64)ablk->size, &afp->proc->mem_used);
 }
 
 int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, aries_memory *req)
@@ -310,7 +335,8 @@ int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, ari
 
 			if (req->phy_addr > 0) {
 				if (req->phy_addr < blk_start || req->phy_addr > blk_end ||
-				    req->phy_addr + size > blk_end || req->phy_addr + size < req->phy_addr) {
+				    req->phy_addr + size > blk_end ||
+				    req->phy_addr + size < req->phy_addr) {
 					ret = -ENOMEM;
 					goto out_unlock;
 				}
@@ -331,12 +357,19 @@ int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, ari
 				ret = -ENOMEM;
 				goto out_unlock;
 			}
+			ablk->spare_fblk = kmalloc(sizeof(*ablk->spare_fblk), GFP_KERNEL);
+			if (!ablk->spare_fblk) {
+				kfree(ablk);
+				ret = -ENOMEM;
+				goto out_unlock;
+			}
+			ablk->id = (u64)atomic64_inc_return(&adev->ddr.next_id);
 
-			/* Pre-allocate split block before mutating trees to keep OOM rollback clean */
 			if (addr > blk_start && addr + size < blk_end) {
 				struct aries_ddr_free_blk *tail_blk = kmalloc(sizeof(*tail_blk),
 									      GFP_KERNEL);
 				if (!tail_blk) {
+					kfree(ablk->spare_fblk);
 					kfree(ablk);
 					ret = -ENOMEM;
 					goto out_unlock;
@@ -349,6 +382,7 @@ int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, ari
 							     aries_ddr_rht_params);
 				if (ret) {
 					kfree(tail_blk);
+					kfree(ablk->spare_fblk);
 					kfree(ablk);
 					goto out_unlock;
 				}
@@ -367,6 +401,7 @@ int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, ari
 				ret = rhashtable_insert_fast(&afp->ddr_allocs, &ablk->node,
 							     aries_ddr_rht_params);
 				if (ret) {
+					kfree(ablk->spare_fblk);
 					kfree(ablk);
 					goto out_unlock;
 				}
@@ -387,9 +422,10 @@ int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, ari
 
 			bank->avail -= size;
 			if (afp->proc)
-				afp->proc->mem_used += size;
+				atomic64_add((s64)size, &afp->proc->mem_used);
 
-			req->handle = ablk;
+			/* Opaque non-zero ID instead of raw kernel heap pointer */
+			req->handle = (void *)(uintptr_t)ablk->id;
 			req->phy_addr = ablk->addr;
 			ret = 0;
 			goto out_unlock;
@@ -420,6 +456,7 @@ int aries_mm_free(struct aries_open_dev *adev, struct aries_open_file *afp, u64 
 
 	rhashtable_remove_fast(&afp->ddr_allocs, &ablk->node, aries_ddr_rht_params);
 	ddr_release_block_locked(adev, afp, ablk);
+	kfree(ablk->spare_fblk);
 	kfree(ablk);
 
 	mutex_unlock(&adev->ddr.lock);
@@ -432,6 +469,7 @@ static void ddr_free_cb(void *ptr, void *arg)
 	struct aries_open_file *afp = arg;
 
 	ddr_release_block_locked(afp->adev, afp, ablk);
+	kfree(ablk->spare_fblk);
 	kfree(ablk);
 }
 

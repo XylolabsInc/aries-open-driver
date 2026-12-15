@@ -7,6 +7,7 @@
  * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/interrupt.h>
@@ -18,7 +19,9 @@
 #include "aries_compat.h"
 #include "aries_open.h"
 
-#define ARIES_IMASK_HOST_ACTIVE  0xFF7FFFFFU
+/* Only enable handled interrupt sources: DMA done [3:0], DMA err [11:8], NPU done [24] */
+#define ARIES_IMASK_HOST_DMA     (GENMASK(3, 0) | GENMASK(11, 8))
+#define ARIES_IMASK_HOST_ACTIVE  (ARIES_IMASK_HOST_DMA | BIT(24))
 #define ARIES_INVALID_MMIO_VAL   0xFFFFFFFFU
 
 /* Hardware bitfield decoders for telemetry registers */
@@ -92,14 +95,19 @@ union aries_reg_pmic {
 
 u32 aries_breg_read(struct aries_open_dev *adev, enum aries_bridge_reg reg)
 {
-	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
+	u32 val;
+
+	if (!adev->bar_dma || atomic_read(&adev->removing))
 		return ARIES_INVALID_MMIO_VAL;
-	return ioread32(adev->bar_dma + ((size_t)reg * 4));
+	val = ioread32(adev->bar_dma + ((size_t)reg * 4));
+	if (unlikely(val == ARIES_INVALID_MMIO_VAL && !aries_open_pci_online(adev->pdev)))
+		return ARIES_INVALID_MMIO_VAL;
+	return val;
 }
 
 void aries_breg_write(struct aries_open_dev *adev, u32 val, enum aries_bridge_reg reg)
 {
-	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
+	if (!adev->bar_dma || atomic_read(&adev->removing))
 		return;
 	iowrite32(val, adev->bar_dma + ((size_t)reg * 4));
 }
@@ -107,10 +115,14 @@ void aries_breg_write(struct aries_open_dev *adev, u32 val, enum aries_bridge_re
 u32 aries_dreg_read(struct aries_open_dev *adev, enum aries_dma_chan chan, enum aries_dma_reg reg)
 {
 	size_t idx = (size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 + (size_t)reg;
+	u32 val;
 
-	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
+	if (!adev->bar_dma || atomic_read(&adev->removing))
 		return ARIES_INVALID_MMIO_VAL;
-	return ioread32(adev->bar_dma + idx * 4);
+	val = ioread32(adev->bar_dma + idx * 4);
+	if (unlikely(val == ARIES_INVALID_MMIO_VAL && !aries_open_pci_online(adev->pdev)))
+		return ARIES_INVALID_MMIO_VAL;
+	return val;
 }
 
 void aries_dreg_write(struct aries_open_dev *adev, u32 val, enum aries_dma_chan chan,
@@ -118,52 +130,86 @@ void aries_dreg_write(struct aries_open_dev *adev, u32 val, enum aries_dma_chan 
 {
 	size_t idx = (size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 + (size_t)reg;
 
-	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
+	if (!adev->bar_dma || atomic_read(&adev->removing))
 		return;
 	iowrite32(val, adev->bar_dma + idx * 4);
 }
 
 u32 aries_npu_read32(struct aries_open_dev *adev, u64 phys_off)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	u32 val;
+
+	if (atomic_read(&adev->removing) || (phys_off & 3ULL))
 		return ARIES_INVALID_MMIO_VAL;
 
-	if (phys_off >= ARIES_NPU_REG_START && phys_off < ARIES_NPU_REG_END) {
+	if (phys_off >= ARIES_NPU_REG_START &&
+	    phys_off <= ARIES_NPU_REG_END - sizeof(u32)) {
 		u64 bar_off = (phys_off - ARIES_NPU_REG_START) + ARIES_NPU_REG_BAR_OFF;
 
-		return ioread32(adev->bar_reg + bar_off);
-	}
-	if (phys_off >= ARIES_SYS_REG_START && phys_off < ARIES_SYS_REG_END) {
+		if (!adev->bar_reg)
+			return ARIES_INVALID_MMIO_VAL;
+		val = ioread32(adev->bar_reg + bar_off);
+	} else if (phys_off >= ARIES_SYS_REG_START &&
+		   phys_off <= ARIES_SYS_REG_END - sizeof(u32)) {
 		u64 bar_off = (phys_off - ARIES_SYS_REG_START) + ARIES_SYS_REG_BAR_OFF;
 
-		return ioread32(adev->bar_reg + bar_off);
-	}
-	if (phys_off >= ARIES_INTERNAL_START && phys_off < ARIES_INTERNAL_END) {
+		if (!adev->bar_reg)
+			return ARIES_INVALID_MMIO_VAL;
+		val = ioread32(adev->bar_reg + bar_off);
+	} else if (phys_off >= ARIES_INTERNAL_START &&
+		   phys_off <= ARIES_INTERNAL_END - sizeof(u32)) {
 		u64 bar_off = (phys_off - ARIES_INTERNAL_START) + ARIES_INTERNAL_BAR_OFF;
 
-		return ioread32(adev->bar_internal + bar_off);
+		if (!adev->bar_internal)
+			return ARIES_INVALID_MMIO_VAL;
+		val = ioread32(adev->bar_internal + bar_off);
+	} else {
+		return 0xDEADC0DEU;
 	}
-	return 0xDEADC0DEU;
+
+	if (unlikely(val == ARIES_INVALID_MMIO_VAL && !aries_open_pci_online(adev->pdev)))
+		return ARIES_INVALID_MMIO_VAL;
+	return val;
 }
 
 void aries_npu_write32(struct aries_open_dev *adev, u32 val, u64 phys_off)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || (phys_off & 3ULL))
 		return;
 
-	if (phys_off >= ARIES_NPU_REG_START && phys_off < ARIES_NPU_REG_END) {
+	if (phys_off >= ARIES_NPU_REG_START &&
+	    phys_off <= ARIES_NPU_REG_END - sizeof(u32)) {
 		u64 bar_off = (phys_off - ARIES_NPU_REG_START) + ARIES_NPU_REG_BAR_OFF;
 
-		iowrite32(val, adev->bar_reg + bar_off);
-	} else if (phys_off >= ARIES_SYS_REG_START && phys_off < ARIES_SYS_REG_END) {
+		if (adev->bar_reg)
+			iowrite32(val, adev->bar_reg + bar_off);
+	} else if (phys_off >= ARIES_SYS_REG_START &&
+		   phys_off <= ARIES_SYS_REG_END - sizeof(u32)) {
 		u64 bar_off = (phys_off - ARIES_SYS_REG_START) + ARIES_SYS_REG_BAR_OFF;
 
-		iowrite32(val, adev->bar_reg + bar_off);
-	} else if (phys_off >= ARIES_INTERNAL_START && phys_off < ARIES_INTERNAL_END) {
+		if (adev->bar_reg)
+			iowrite32(val, adev->bar_reg + bar_off);
+	} else if (phys_off >= ARIES_INTERNAL_START &&
+		   phys_off <= ARIES_INTERNAL_END - sizeof(u32)) {
 		u64 bar_off = (phys_off - ARIES_INTERNAL_START) + ARIES_INTERNAL_BAR_OFF;
 
-		iowrite32(val, adev->bar_internal + bar_off);
+		if (adev->bar_internal)
+			iowrite32(val, adev->bar_internal + bar_off);
 	}
+}
+
+u32 aries_core_read_status(struct aries_open_dev *adev, int cluster, int hw_core)
+{
+	u64 addr = ARIES_NPU_REG_START + (u64)cluster * 0x1000ULL + (u64)hw_core * 0x100ULL;
+
+	return aries_npu_read32(adev, addr);
+}
+
+u32 aries_core_read_control(struct aries_open_dev *adev, int cluster, int hw_core)
+{
+	u64 addr = ARIES_CORE_REG_CONTROL_BASE + (u64)cluster * 0x1000ULL + (u64)hw_core * 0x100ULL;
+
+	return aries_npu_read32(adev, addr);
 }
 
 void aries_core_write_control(struct aries_open_dev *adev, int cluster, int hw_core, u32 val)
@@ -195,6 +241,13 @@ u32 aries_core_read_dbg_dep(struct aries_open_dev *adev, int idx, int cluster, i
 	return aries_npu_read32(adev, addr);
 }
 
+u32 aries_cluster_read_irq(struct aries_open_dev *adev, int cluster)
+{
+	u64 addr = ARIES_CLUSTER_REG_IRQ_BASE + (u64)cluster * 0x1000ULL;
+
+	return aries_npu_read32(adev, addr);
+}
+
 void aries_cluster_write_irq(struct aries_open_dev *adev, int cluster, u32 val)
 {
 	u64 addr = ARIES_CLUSTER_REG_IRQ_BASE + (u64)cluster * 0x1000ULL;
@@ -207,7 +260,7 @@ static void aries_set_zero_fan(struct aries_open_dev *adev, bool enable)
 	union aries_reg_mon_ctrl reg;
 	int i;
 
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return;
 
 	reg.raw = aries_npu_read32(adev, ARIES_REG_MON_CONTROL);
@@ -219,7 +272,7 @@ static void aries_set_zero_fan(struct aries_open_dev *adev, bool enable)
 		reg.zero_fan_mode = enable ? 1U : 0U;
 		aries_npu_write32(adev, reg.raw, ARIES_REG_MON_CONTROL);
 		for (i = 0; i < 3000; i++) {
-			if (!aries_open_pci_online(adev->pdev))
+			if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 				break;
 			msleep(1);
 			reg.raw = aries_npu_read32(adev, ARIES_REG_MON_CONTROL);
@@ -231,16 +284,29 @@ static void aries_set_zero_fan(struct aries_open_dev *adev, bool enable)
 
 void aries_hw_set_active(struct aries_open_dev *adev, bool enable)
 {
-	if (!adev || !aries_open_pci_online(adev->pdev))
+	int i;
+
+	if (!adev || atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return;
 
 	if (enable) {
+		aries_npu_write32(adev, 0x0, ARIES_REG_CLK_GATE_SUB);
 		aries_npu_write32(adev, 0x0, ARIES_REG_CLK_GATE_TOP);
+		/* Flush posted write and wait briefly for PLL ramp out of idle gating */
+		(void)aries_npu_read32(adev, ARIES_REG_CLK_GATE_TOP);
+		for (i = 0; i < 20; i++) {
+			int clk = aries_tel_clock_npu(adev);
+
+			if (clk < 0 || clk > 100000000)
+				break;
+			msleep(1);
+		}
 		aries_set_zero_fan(adev, false);
 	} else {
 		aries_set_zero_fan(adev, true);
 		aries_npu_write32(adev, 0x1, ARIES_REG_CLK_GATE_TOP);
 		aries_npu_write32(adev, 0xC, ARIES_REG_CLK_GATE_SUB);
+		(void)aries_npu_read32(adev, ARIES_REG_CLK_GATE_SUB);
 	}
 }
 
@@ -290,7 +356,7 @@ int aries_tel_clock_noc(struct aries_open_dev *adev)
 
 int aries_tel_temp_bus(struct aries_open_dev *adev)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	if (adev->fw_pre_1_2_4) {
@@ -306,7 +372,7 @@ int aries_tel_temp_bus(struct aries_open_dev *adev)
 
 int aries_tel_temp_ne(struct aries_open_dev *adev)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	if (adev->fw_pre_1_2_4) {
@@ -324,7 +390,9 @@ int aries_tel_temp_mem(struct aries_open_dev *adev)
 {
 	union aries_reg_mon_status r;
 
-	if (!aries_open_pci_online(adev->pdev) || adev->fw_pre_1_2_4)
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
+	if (adev->fw_pre_1_2_4)
 		return 0;
 	r.raw = aries_npu_read32(adev, ARIES_REG_MON_STATUS);
 	return (s8)r.temp_mem;
@@ -334,7 +402,9 @@ int aries_tel_temp_pcie(struct aries_open_dev *adev)
 {
 	union aries_reg_mon_status r;
 
-	if (!aries_open_pci_online(adev->pdev) || adev->fw_pre_1_2_4)
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
+	if (adev->fw_pre_1_2_4)
 		return 0;
 	r.raw = aries_npu_read32(adev, ARIES_REG_MON_STATUS);
 	return (s8)r.temp_pcie;
@@ -344,15 +414,17 @@ int aries_tel_temp_misc(struct aries_open_dev *adev)
 {
 	union aries_reg_mon_status2 r;
 
-	if (!aries_open_pci_online(adev->pdev) || adev->fw_pre_1_2_4)
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
+	if (adev->fw_pre_1_2_4)
 		return 0;
 	r.raw = aries_npu_read32(adev, ARIES_REG_MON_STATUS2);
-	return (int)r.temp_misc;
+	return (s8)r.temp_misc;
 }
 
 int aries_tel_fan_duty(struct aries_open_dev *adev)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	if (adev->fw_pre_1_2_4) {
@@ -370,7 +442,9 @@ int aries_tel_chip_id(struct aries_open_dev *adev)
 {
 	union aries_reg_mon_status2 r;
 
-	if (!aries_open_pci_online(adev->pdev) || adev->fw_pre_1_2_4)
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
+		return -ENODEV;
+	if (adev->fw_pre_1_2_4)
 		return 0;
 	r.raw = aries_npu_read32(adev, ARIES_REG_MON_STATUS2);
 	return (int)r.chip_id;
@@ -378,7 +452,7 @@ int aries_tel_chip_id(struct aries_open_dev *adev)
 
 int aries_tel_set_extra_pmic(struct aries_open_dev *adev, int pmic_id)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	if (adev->fw_pre_1_2_4) {
@@ -397,7 +471,7 @@ int aries_tel_set_extra_pmic(struct aries_open_dev *adev, int pmic_id)
 
 int aries_tel_get_extra_pmic(struct aries_open_dev *adev)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	if (adev->fw_pre_1_2_4) {
@@ -415,7 +489,7 @@ int aries_tel_power(struct aries_open_dev *adev, enum aries_power_metric metric,
 {
 	union aries_reg_pmic reg;
 
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
 	reg.w[0] = aries_npu_read32(adev, extra ? ARIES_REG_POWER_EXTRA_0 : ARIES_REG_POWER_TOTAL_0);
@@ -465,26 +539,26 @@ int aries_tel_power(struct aries_open_dev *adev, enum aries_power_metric metric,
 		case ARIES_PWR_MA: return (int)((u32)reg.current_raw * 100U);
 		}
 		break;
-	case 0x546E: { /* TPS546E25 Linear11 current */
-		s32 mant = (s32)(reg.current_raw & 0x07FFU);
+	case 0x546E: { /* TPS546E25 Linear11 current (s64 to avoid signed shift UB) */
+		s64 mant = (s64)(reg.current_raw & 0x07FFU);
 		s32 exp = (s32)((reg.current_raw >> 11) & 0x1FU);
-		s32 ma;
+		s64 ma;
 
-		if (mant & 0x0400)
-			mant |= ~0x07FF;
+		if (mant & 0x0400LL)
+			mant |= ~0x07FFLL;
 		if (exp & 0x0010)
 			exp |= ~0x001F;
 
-		ma = mant * 1000;
+		ma = mant * 1000LL;
 		if (exp < 0)
 			ma >>= (-exp);
 		else if (exp < 16)
 			ma <<= exp;
 
 		switch (metric) {
-		case ARIES_PWR_MW: return (int)(((s64)reg.voltage_raw * (s64)ma) / 1000LL);
+		case ARIES_PWR_MW: return (int)(((s64)reg.voltage_raw * ma) / 1000LL);
 		case ARIES_PWR_MV: return (int)reg.voltage_raw;
-		case ARIES_PWR_MA: return ma;
+		case ARIES_PWR_MA: return (int)ma;
 		}
 		break;
 	}
@@ -495,18 +569,18 @@ int aries_tel_power(struct aries_open_dev *adev, enum aries_power_metric metric,
 	return 0;
 }
 
-/* Interrupt handling (supports both 1-vector and 32-vector MSI/MSI-X) */
+/* Interrupt handling (supports 1-vector MSI and 32-vector MSI/MSI-X) */
 static irqreturn_t aries_irq_hard_single(int irq, void *data)
 {
 	struct aries_open_dev *adev = data;
 	u32 status;
 
 	(void)irq;
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
-	if (status == 0 || status == ARIES_INVALID_MMIO_VAL)
+	if (status == ARIES_INVALID_MMIO_VAL || !(status & ARIES_IMASK_HOST_ACTIVE))
 		return IRQ_NONE;
 
 	aries_breg_write(adev, 0, ARIES_BREG_IMASK_HOST);
@@ -516,42 +590,73 @@ static irqreturn_t aries_irq_hard_single(int irq, void *data)
 static irqreturn_t aries_irq_thread_single(int irq, void *data)
 {
 	struct aries_open_dev *adev = data;
-	u32 status;
-	irqreturn_t ret = IRQ_NONE;
+	irqreturn_t ret = IRQ_HANDLED;
+	int loops;
 
 	(void)irq;
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing))
 		return IRQ_NONE;
 
-	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
-	if (status == ARIES_INVALID_MMIO_VAL)
-		return IRQ_NONE;
+	for (loops = 0; loops < 64; loops++) {
+		u32 status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
 
-	aries_breg_write(adev, status, ARIES_BREG_ISTATUS_HOST);
-	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
+		if (status == ARIES_INVALID_MMIO_VAL)
+			break;
+		status &= ARIES_IMASK_HOST_ACTIVE;
+		if (!status)
+			break;
 
-	if (status & 0xFFFFU) {
-		aries_dma_irq_notify(adev, status);
-		ret = IRQ_HANDLED;
+		/* W1C only handled interrupt bits */
+		aries_breg_write(adev, status, ARIES_BREG_ISTATUS_HOST);
+
+		if (status & ARIES_IMASK_HOST_DMA) {
+			aries_dma_irq_notify(adev, status);
+			ret = IRQ_HANDLED;
+		}
+		if (status & BIT(24)) {
+			aries_core_irq_notify(adev);
+			ret = IRQ_HANDLED;
+		}
 	}
-	if (status & BIT(24)) {
-		aries_core_irq_notify(adev);
-		ret = IRQ_HANDLED;
+
+	if (!atomic_read(&adev->removing)) {
+		u32 tail;
+
+		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
+		/* Final check in case an edge latched right before unmask */
+		tail = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
+		if (tail != ARIES_INVALID_MMIO_VAL && (tail & ARIES_IMASK_HOST_ACTIVE)) {
+			tail &= ARIES_IMASK_HOST_ACTIVE;
+			aries_breg_write(adev, tail, ARIES_BREG_ISTATUS_HOST);
+			if (tail & ARIES_IMASK_HOST_DMA) {
+				aries_dma_irq_notify(adev, tail);
+				ret = IRQ_HANDLED;
+			}
+			if (tail & BIT(24)) {
+				aries_core_irq_notify(adev);
+				ret = IRQ_HANDLED;
+			}
+		}
 	}
+
 	return ret;
 }
 
 static irqreturn_t aries_irq_dma_vec(int irq, void *data)
 {
-	struct aries_open_dev *adev = data;
+	struct aries_dma_irq_ctx *ictx = data;
+	struct aries_open_dev *adev = ictx->adev;
 	u32 status;
 
 	(void)irq;
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing))
 		return IRQ_NONE;
 
-	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST) & 0xFFFFU;
-	if (!status || status == 0xFFFFU)
+	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
+	if (status == ARIES_INVALID_MMIO_VAL)
+		return IRQ_NONE;
+	status &= ictx->bit_mask;
+	if (!status)
 		return IRQ_NONE;
 
 	aries_breg_write(adev, status, ARIES_BREG_ISTATUS_HOST);
@@ -565,7 +670,7 @@ static irqreturn_t aries_irq_npu_hard(int irq, void *data)
 	u32 status;
 
 	(void)irq;
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -581,7 +686,7 @@ static irqreturn_t aries_irq_npu_thread(int irq, void *data)
 	struct aries_open_dev *adev = data;
 
 	(void)irq;
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing))
 		return IRQ_NONE;
 
 	aries_core_irq_notify(adev);
@@ -644,6 +749,7 @@ static void populate_driver_info(struct aries_open_dev *adev)
 		pci_read_config_word(pdev, exp_cap + PCI_EXP_LNKSTA, &lnksta);
 		info->pcie.gen = lnksta & 0xFU;
 		info->pcie.lanes = (lnksta >> 4) & 0x3FU;
+		info->pcie.en = 1;
 	}
 
 	pci_read_config_byte(pdev, PCI_REVISION_ID, &rev_id);
@@ -686,10 +792,59 @@ static void release_requested_irqs(struct aries_open_dev *adev)
 
 	for (v = 0; v < 32; v++) {
 		if (adev->irq_requested[v]) {
-			pci_free_irq(adev->pdev, (unsigned int)v, adev);
+			void *cookie = (adev->irq_vectors >= 32 && v != 24) ?
+				       (void *)&adev->dma_irq_ctxs[v] : (void *)adev;
+
+			pci_free_irq(adev->pdev, (unsigned int)v, cookie);
 			adev->irq_requested[v] = false;
 		}
 	}
+}
+
+static void unmap_and_release_bars(struct aries_open_dev *adev)
+{
+	struct pci_dev *pdev = adev->pdev;
+
+	if (adev->bar_internal) {
+		iounmap(adev->bar_internal);
+		adev->bar_internal = NULL;
+	}
+	if (adev->bar_reg) {
+		pci_iounmap(pdev, adev->bar_reg);
+		adev->bar_reg = NULL;
+	}
+	if (adev->bar_dma) {
+		pci_iounmap(pdev, adev->bar_dma);
+		adev->bar_dma = NULL;
+	}
+
+	if (adev->bars_requested[ARIES_BAR_INTERNAL]) {
+		pci_release_region(pdev, ARIES_BAR_INTERNAL);
+		adev->bars_requested[ARIES_BAR_INTERNAL] = false;
+	}
+	if (adev->bars_requested[ARIES_BAR_REG]) {
+		pci_release_region(pdev, ARIES_BAR_REG);
+		adev->bars_requested[ARIES_BAR_REG] = false;
+	}
+	if (adev->bars_requested[ARIES_BAR_DMA]) {
+		pci_release_region(pdev, ARIES_BAR_DMA);
+		adev->bars_requested[ARIES_BAR_DMA] = false;
+	}
+}
+
+static int validate_bar(struct pci_dev *pdev, int bar, resource_size_t min_len)
+{
+	if (!(pci_resource_flags(pdev, bar) & IORESOURCE_MEM)) {
+		dev_err(&pdev->dev, "BAR%d is not IORESOURCE_MEM\n", bar);
+		return -ENODEV;
+	}
+	if (pci_resource_len(pdev, bar) < min_len) {
+		dev_err(&pdev->dev, "BAR%d length 0x%llx < required 0x%llx\n",
+			bar, (unsigned long long)pci_resource_len(pdev, bar),
+			(unsigned long long)min_len);
+		return -ENODEV;
+	}
+	return 0;
 }
 
 int aries_pci_hw_init(struct aries_open_dev *adev)
@@ -698,58 +853,98 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 	unsigned int max_vecs;
 	int ret, v;
 
-	ret = pcim_enable_device(pdev);
+	ret = validate_bar(pdev, ARIES_BAR_DMA, ARIES_BAR0_MIN_LEN);
+	if (ret < 0)
+		return ret;
+	ret = validate_bar(pdev, ARIES_BAR_REG, ARIES_BAR2_MIN_LEN);
+	if (ret < 0)
+		return ret;
+	ret = validate_bar(pdev, ARIES_BAR_INTERNAL, ARIES_BAR4_MIN_LEN);
+	if (ret < 0)
+		return ret;
+
+	ret = pci_enable_device(pdev);
 	if (ret < 0) {
-		dev_err(&pdev->dev, "pcim_enable_device failed: %d\n", ret);
+		dev_err(&pdev->dev, "pci_enable_device failed: %d\n", ret);
 		return ret;
 	}
+	adev->pci_enabled = true;
+
+	ret = pci_request_region(pdev, ARIES_BAR_DMA, ARIES_OPEN_DRIVER_NAME);
+	if (ret < 0)
+		goto err_disable;
+	adev->bars_requested[ARIES_BAR_DMA] = true;
+
+	ret = pci_request_region(pdev, ARIES_BAR_REG, ARIES_OPEN_DRIVER_NAME);
+	if (ret < 0)
+		goto err_bars;
+	adev->bars_requested[ARIES_BAR_REG] = true;
+
+	ret = pci_request_region(pdev, ARIES_BAR_INTERNAL, ARIES_OPEN_DRIVER_NAME);
+	if (ret < 0)
+		goto err_bars;
+	adev->bars_requested[ARIES_BAR_INTERNAL] = true;
+
+	adev->bar_dma = pci_iomap(pdev, ARIES_BAR_DMA, 0);
+	if (!adev->bar_dma) {
+		ret = -ENOMEM;
+		dev_err(&pdev->dev, "failed to map BAR0\n");
+		goto err_bars;
+	}
+
+	adev->bar_reg = pci_iomap(pdev, ARIES_BAR_REG, 0);
+	if (!adev->bar_reg) {
+		ret = -ENOMEM;
+		dev_err(&pdev->dev, "failed to map BAR2\n");
+		goto err_bars;
+	}
+
+	/* Map BAR4 write-combining so userspace WC mappings match x86 PAT */
+	adev->bar_internal = ioremap_wc(pci_resource_start(pdev, ARIES_BAR_INTERNAL),
+					pci_resource_len(pdev, ARIES_BAR_INTERNAL));
+	if (!adev->bar_internal) {
+		ret = -ENOMEM;
+		dev_err(&pdev->dev, "failed to WC-map BAR4\n");
+		goto err_bars;
+	}
+
+	/* Quiesce any leftover DMA and mask/clear IRQs BEFORE enabling bus mastering */
+	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
+	aries_dma_stop_all(adev);
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
+
 	pci_set_master(pdev);
-
-	adev->bar_dma = aries_open_iomap_bar(pdev, ARIES_BAR_DMA, ARIES_OPEN_DRIVER_NAME);
-	if (IS_ERR(adev->bar_dma)) {
-		ret = PTR_ERR(adev->bar_dma);
-		adev->bar_dma = NULL;
-		dev_err(&pdev->dev, "failed to map BAR0: %d\n", ret);
-		return ret;
-	}
-
-	adev->bar_reg = aries_open_iomap_bar(pdev, ARIES_BAR_REG, ARIES_OPEN_DRIVER_NAME);
-	if (IS_ERR(adev->bar_reg)) {
-		ret = PTR_ERR(adev->bar_reg);
-		adev->bar_reg = NULL;
-		dev_err(&pdev->dev, "failed to map BAR2: %d\n", ret);
-		return ret;
-	}
-
-	adev->bar_internal = aries_open_iomap_bar(pdev, ARIES_BAR_INTERNAL, ARIES_OPEN_DRIVER_NAME);
-	if (IS_ERR(adev->bar_internal)) {
-		ret = PTR_ERR(adev->bar_internal);
-		adev->bar_internal = NULL;
-		dev_err(&pdev->dev, "failed to map BAR4: %d\n", ret);
-		return ret;
-	}
+	pci_save_state(pdev);
 
 	ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
 	if (ret < 0) {
 		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
 		if (ret < 0) {
 			dev_err(&pdev->dev, "failed to set 64/32-bit DMA mask: %d\n", ret);
-			return ret;
+			goto err_master;
 		}
 	}
 	adev->dma_max_seg = aries_open_max_dma_segment(pdev);
 
-	/* Try 32-vector MSI/MSI-X first (if configured), gracefully falling back to 1 vector */
 	max_vecs = clamp_t(unsigned int, aries_msi_vectors_req, 1U, 32U);
 	ret = pci_alloc_irq_vectors(pdev, 1, max_vecs, PCI_IRQ_ALL_TYPES);
 	if (ret < 1) {
 		dev_err(&pdev->dev, "pci_alloc_irq_vectors failed: %d\n", ret);
-		return ret;
+		goto err_master;
+	}
+	/* If partial multi-vector MSI (2..31) was granted, re-allocate 1 vector cleanly */
+	if (ret > 1 && ret < 32) {
+		pci_free_irq_vectors(pdev);
+		ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_ALL_TYPES);
+		if (ret < 1) {
+			dev_err(&pdev->dev, "pci_alloc_irq_vectors(1) failed: %d\n", ret);
+			goto err_master;
+		}
 	}
 	adev->irq_vectors = ret;
 
 	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
-	aries_breg_write(adev, 0xFFFFFFFFU, ARIES_BREG_ISTATUS_HOST);
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 
 	if (adev->irq_vectors >= 32) {
 		static const int dma_vecs[] = { 0, 1, 2, 3, 8, 9, 10, 11 };
@@ -757,113 +952,144 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 		for (v = 0; v < (int)ARRAY_SIZE(dma_vecs); v++) {
 			int vec = dma_vecs[v];
 
+			adev->dma_irq_ctxs[vec].adev = adev;
+			adev->dma_irq_ctxs[vec].bit_mask = BIT(vec);
 			ret = pci_request_irq(pdev, (unsigned int)vec, aries_irq_dma_vec, NULL,
-					      adev, "aries%d-dma%d", adev->index, vec);
-			if (ret < 0) {
-				release_requested_irqs(adev);
-				pci_free_irq_vectors(pdev);
-				return ret;
-			}
+					      &adev->dma_irq_ctxs[vec], "aries%d-dma%d",
+					      adev->index, vec);
+			if (ret < 0)
+				goto err_irqs;
 			adev->irq_requested[vec] = true;
 		}
 
 		ret = pci_request_irq(pdev, 24, aries_irq_npu_hard, aries_irq_npu_thread, adev,
 				      "aries%d-npu", adev->index);
-		if (ret < 0) {
-			release_requested_irqs(adev);
-			pci_free_irq_vectors(pdev);
-			return ret;
-		}
+		if (ret < 0)
+			goto err_irqs;
 		adev->irq_requested[24] = true;
 	} else {
 		ret = pci_request_irq(pdev, 0, aries_irq_hard_single, aries_irq_thread_single,
 				      adev, "aries%d", adev->index);
-		if (ret < 0) {
-			pci_free_irq_vectors(pdev);
-			return ret;
-		}
+		if (ret < 0)
+			goto err_irqs;
 		adev->irq_requested[0] = true;
 	}
 
-	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
+	/* Capture initial toggle bitmap BEFORE enabling host interrupts */
+	mutex_lock(&adev->ts_lock);
 	adev->npu_done_prev = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
+	mutex_unlock(&adev->ts_lock);
 	adev->fw_pre_1_2_4 = fw_is_pre_1_2_4(adev);
 	adev->signal_mode = fw_at_least(adev, 0, 12) ? ARIES_SIG_INTERRUPT : ARIES_SIG_POLL;
+
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
+	adev->imask_saved = ARIES_IMASK_HOST_ACTIVE;
 
 	populate_driver_info(adev);
 
 	dev_info(&pdev->dev,
-		 "aries%d ready (MSI vectors=%d, poll_dma<=%uB, fw_pre_1.2.4=%d)\n",
-		 adev->index, adev->irq_vectors, aries_poll_dma_threshold, adev->fw_pre_1_2_4);
+		 "aries%d ready (MSI vectors=%d, poll_dma<=%uB, max_dma=%luMiB, fw_pre_1.2.4=%d)\n",
+		 adev->index, adev->irq_vectors, aries_poll_dma_threshold,
+		 aries_max_dma_bytes >> 20, adev->fw_pre_1_2_4);
 	return 0;
+
+err_irqs:
+	release_requested_irqs(adev);
+	pci_free_irq_vectors(pdev);
+	adev->irq_vectors = 0;
+err_master:
+	pci_clear_master(pdev);
+err_bars:
+	unmap_and_release_bars(adev);
+err_disable:
+	pci_disable_device(pdev);
+	adev->pci_enabled = false;
+	return ret;
 }
 
 void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 {
 	struct pci_dev *pdev = adev->pdev;
 
-	if (aries_open_pci_online(pdev)) {
-		aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
-		aries_breg_write(adev, 0xFFFFFFFFU, ARIES_BREG_ISTATUS_HOST);
+	if (adev->bar_dma && aries_open_pci_online(pdev)) {
+		iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
+		iowrite32(ARIES_IMASK_HOST_ACTIVE,
+			  adev->bar_dma + (size_t)ARIES_BREG_ISTATUS_HOST * 4);
 	}
 
 	release_requested_irqs(adev);
 
-	if (aries_open_pci_online(pdev))
-		aries_dma_abort_all(adev);
+	if (adev->bar_dma && aries_open_pci_online(pdev))
+		aries_dma_stop_all(adev);
+
+	pci_clear_master(pdev);
 
 	if (adev->irq_vectors > 0) {
 		pci_free_irq_vectors(pdev);
 		adev->irq_vectors = 0;
 	}
+
+	unmap_and_release_bars(adev);
+
+	if (adev->pci_enabled) {
+		pci_disable_device(pdev);
+		adev->pci_enabled = false;
+	}
 }
 
 void aries_pci_hw_suspend(struct aries_open_dev *adev)
 {
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return;
-	adev->imask_saved = aries_breg_read(adev, ARIES_BREG_IMASK_HOST);
+	adev->imask_saved = ARIES_IMASK_HOST_ACTIVE;
 	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
-	aries_breg_write(adev, 0xFFFFFFFFU, ARIES_BREG_ISTATUS_HOST);
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 }
 
 void aries_pci_hw_resume(struct aries_open_dev *adev)
 {
+	u32 mask = adev->imask_saved ? adev->imask_saved : ARIES_IMASK_HOST_ACTIVE;
+
 	if (!aries_open_pci_online(adev->pdev))
 		return;
-	aries_breg_write(adev, adev->imask_saved, ARIES_BREG_IMASK_HOST);
+	mutex_lock(&adev->ts_lock);
 	adev->npu_done_prev = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
+	mutex_unlock(&adev->ts_lock);
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
+	aries_breg_write(adev, mask, ARIES_BREG_IMASK_HOST);
 }
 
 int aries_pci_mmap_bar(struct aries_open_dev *adev, struct vm_area_struct *vma)
 {
 	unsigned long addr = vma->vm_pgoff << PAGE_SHIFT;
 	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long end_addr;
 	unsigned long bar_off;
-	int bar_idx = ARIES_BAR_REG;
+	resource_size_t bar_len;
 	unsigned long pfn;
 
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
 	if (size == 0 || addr + size < addr)
 		return -EINVAL;
+	end_addr = addr + size;
 
-	if (addr >= ARIES_NPU_REG_START && addr + size <= ARIES_NPU_REG_END) {
-		bar_off = ARIES_NPU_REG_BAR_OFF + (addr - ARIES_NPU_REG_START);
-	} else if (addr >= ARIES_SYS_REG_START && addr + size <= ARIES_SYS_REG_END) {
-		bar_off = ARIES_SYS_REG_BAR_OFF + (addr - ARIES_SYS_REG_START);
-	} else if (addr >= ARIES_INTERNAL_START && addr + size <= ARIES_INTERNAL_END) {
-		bar_off = ARIES_INTERNAL_BAR_OFF + (addr - ARIES_INTERNAL_START);
-		bar_idx = ARIES_BAR_INTERNAL;
-	} else {
+	/* Restrict userspace mmap strictly to the BAR4 internal IMEM window (no L2SRAM) */
+	if (addr < ARIES_INTERNAL_START || end_addr > ARIES_INTERNAL_END)
 		return -EINVAL;
-	}
+	if ((addr < ARIES_L2SRAM0_END && end_addr > ARIES_L2SRAM0_START) ||
+	    (addr < ARIES_L2SRAM1_END && end_addr > ARIES_L2SRAM1_START))
+		return -EINVAL;
 
-	pfn = (pci_resource_start(adev->pdev, bar_idx) + bar_off) >> PAGE_SHIFT;
-	if (bar_idx == ARIES_BAR_INTERNAL)
-		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
-	else
-		vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
+	bar_off = ARIES_INTERNAL_BAR_OFF + (addr - ARIES_INTERNAL_START);
+	bar_len = pci_resource_len(adev->pdev, ARIES_BAR_INTERNAL);
+	if (bar_off + size < bar_off || (resource_size_t)(bar_off + size) > bar_len)
+		return -EINVAL;
+
+	pfn = (pci_resource_start(adev->pdev, ARIES_BAR_INTERNAL) + bar_off) >> PAGE_SHIFT;
+	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
 
 	return io_remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
 }
@@ -873,9 +1099,9 @@ ssize_t aries_pci_bar_rw(struct aries_open_dev *adev, char __user *buf, size_t c
 {
 	u32 val;
 
-	if (!aries_open_pci_online(adev->pdev))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
-	if (count != sizeof(u32))
+	if (count != sizeof(u32) || off < 0 || (off & 3LL))
 		return -EINVAL;
 
 	if (write) {
@@ -884,6 +1110,8 @@ ssize_t aries_pci_bar_rw(struct aries_open_dev *adev, char __user *buf, size_t c
 		aries_npu_write32(adev, val, (u64)off);
 	} else {
 		val = aries_npu_read32(adev, (u64)off);
+		if (val == 0xDEADC0DEU)
+			return -EINVAL;
 		if (copy_to_user(buf, &val, sizeof(val)))
 			return -EFAULT;
 	}
