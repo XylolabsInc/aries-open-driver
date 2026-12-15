@@ -1151,11 +1151,6 @@ static void aries_vma_close(struct vm_area_struct *vma)
 	aries_dev_put(adev);
 }
 
-static const struct vm_operations_struct aries_mmap_vm_ops = {
-	.open = aries_vma_open,
-	.close = aries_vma_close,
-};
-
 static int record_mmap_inode(struct aries_open_dev *adev, struct inode *inode)
 {
 	struct aries_mmap_inode *entry;
@@ -1189,7 +1184,7 @@ static int record_mmap_inode(struct aries_open_dev *adev, struct inode *inode)
 	return 0;
 }
 
-void aries_pci_revoke_mmaps(struct aries_open_dev *adev)
+void aries_pci_revoke_mmaps(struct aries_open_dev *adev, bool keep_inodes)
 {
 	struct aries_mmap_inode *entry, *tmp;
 	LIST_HEAD(local_list);
@@ -1198,70 +1193,102 @@ void aries_pci_revoke_mmaps(struct aries_open_dev *adev)
 	list_splice_init(&adev->mmap_inodes, &local_list);
 	mutex_unlock(&adev->mmap_list_lock);
 
+	list_for_each_entry(entry, &local_list, node)
+		unmap_mapping_range(entry->inode->i_mapping, 0, 0, 1);
+
+	/* After AER the same VMAs can fault again, including on other inodes. */
+	if (keep_inodes) {
+		mutex_lock(&adev->mmap_list_lock);
+		list_splice_init(&local_list, &adev->mmap_inodes);
+		mutex_unlock(&adev->mmap_list_lock);
+		return;
+	}
 	list_for_each_entry_safe(entry, tmp, &local_list, node) {
 		list_del(&entry->node);
-		unmap_mapping_range(entry->inode->i_mapping, 0, 0, 1);
 		iput(entry->inode);
 		kfree(entry);
 	}
 }
 
+static int bar_window(struct pci_dev *pdev, pgoff_t pgoff, unsigned long size,
+		      unsigned long *pfn)
+{
+	u64 addr = (u64)pgoff << PAGE_SHIFT;
+	u64 end_addr = addr + size;
+	u64 bar_off;
+	int bar_idx;
+
+	if ((addr >> PAGE_SHIFT) != pgoff || end_addr <= addr)
+		return -EINVAL;
+
+	if (addr >= ARIES_NPU_REG_START && end_addr <= ARIES_NPU_REG_END) {
+		bar_idx = ARIES_BAR_REG;
+		bar_off = ARIES_NPU_REG_BAR_OFF + (addr - ARIES_NPU_REG_START);
+	} else if (addr >= ARIES_INTERNAL_START && end_addr <= ARIES_INTERNAL_END) {
+		bar_idx = ARIES_BAR_INTERNAL;
+		bar_off = ARIES_INTERNAL_BAR_OFF + (addr - ARIES_INTERNAL_START);
+	} else {
+		return -EINVAL;
+	}
+
+	if (bar_off + size > pci_resource_len(pdev, bar_idx))
+		return -EINVAL;
+	if (pfn)
+		*pfn = (pci_resource_start(pdev, bar_idx) + bar_off) >> PAGE_SHIFT;
+	return bar_idx;
+}
+
+/*
+ * The VMA is not on i_mmap until after ->mmap returns. Install PTEs only
+ * from a linked VMA. Revocation takes this same lock after setting removing,
+ * then drops it before walking the mappings. Never nest io_sem under mmap_lock.
+ */
+static vm_fault_t aries_vma_fault(struct vm_fault *vmf)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	struct aries_open_dev *adev = vma->vm_private_data;
+	vm_fault_t ret = VM_FAULT_SIGBUS;
+	unsigned long pfn;
+
+	mutex_lock(&adev->mmap_list_lock);
+	if (!atomic_read(&adev->removing) && aries_open_pci_online(adev->pdev) &&
+	    bar_window(adev->pdev, vmf->pgoff, PAGE_SIZE, &pfn) >= 0)
+		ret = vmf_insert_pfn_prot(vma, vmf->address, pfn,
+					  pgprot_decrypted(vma->vm_page_prot));
+	mutex_unlock(&adev->mmap_list_lock);
+	return ret;
+}
+
+static const struct vm_operations_struct aries_mmap_vm_ops = {
+	.open = aries_vma_open,
+	.close = aries_vma_close,
+	.fault = aries_vma_fault,
+};
+
 int aries_pci_mmap_bar(struct aries_open_dev *adev, struct file *filp, struct vm_area_struct *vma)
 {
-	unsigned long addr = vma->vm_pgoff << PAGE_SHIFT;
-	unsigned long size = vma->vm_end - vma->vm_start;
-	unsigned long end_addr;
-	unsigned long bar_off;
-	resource_size_t bar_len;
-	int bar_idx, ret;
-	bool use_wc;
-	unsigned long pfn;
+	int bar, ret;
 
 	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 	if (!(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
-	if (size == 0 || addr + size < addr)
-		return -EINVAL;
-	end_addr = addr + size;
 
-	if (addr >= ARIES_NPU_REG_START && end_addr <= ARIES_NPU_REG_END) {
-		bar_idx = ARIES_BAR_REG;
-		bar_off = ARIES_NPU_REG_BAR_OFF + (addr - ARIES_NPU_REG_START);
-		use_wc = false;
-	} else if (addr >= ARIES_INTERNAL_START && end_addr <= ARIES_INTERNAL_END) {
-		bar_idx = ARIES_BAR_INTERNAL;
-		bar_off = ARIES_INTERNAL_BAR_OFF + (addr - ARIES_INTERNAL_START);
-		use_wc = true;
-	} else {
-		return -EINVAL;
-	}
-
-	bar_len = pci_resource_len(adev->pdev, bar_idx);
-	if (bar_off + size < bar_off || (resource_size_t)(bar_off + size) > bar_len)
-		return -EINVAL;
-
+	bar = bar_window(adev->pdev, vma->vm_pgoff, vma->vm_end - vma->vm_start, NULL);
+	if (bar < 0)
+		return bar;
 	ret = record_mmap_inode(adev, file_inode(filp));
 	if (ret < 0)
 		return ret;
 
-	pfn = (pci_resource_start(adev->pdev, bar_idx) + bar_off) >> PAGE_SHIFT;
-	vma->vm_page_prot = use_wc ? pgprot_writecombine(vma->vm_page_prot) :
-				     pgprot_noncached(vma->vm_page_prot);
-
-	ret = io_remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
-	if (ret < 0)
-		return ret;
-
-	if (atomic_read(&adev->removing)) {
-		zap_vma_ptes(vma, vma->vm_start, size);
-		return -ENODEV;
-	}
-
+	aries_set_io_flags(vma);
+	if (bar == ARIES_BAR_INTERNAL)
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	else
+		vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
 	vma->vm_private_data = adev;
 	vma->vm_ops = &aries_mmap_vm_ops;
-	atomic_inc(&adev->active_mmaps);
-	aries_dev_get(adev);
+	aries_vma_open(vma);
 	return 0;
 }
 

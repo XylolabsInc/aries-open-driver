@@ -44,6 +44,17 @@
 #define ARIES_HWMON_INFO_PTR(info) ((const struct hwmon_channel_info **)(info))
 #endif
 
+static inline void aries_set_io_flags(struct vm_area_struct *vma)
+{
+	const vm_flags_t flags = VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_set(vma, flags);
+#else
+	vma->vm_flags |= flags;
+#endif
+}
+
 static inline unsigned int aries_open_max_dma_segment(struct pci_dev *pdev)
 {
 	size_t limit = dma_max_mapping_size(&pdev->dev);
