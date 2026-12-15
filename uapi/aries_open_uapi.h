@@ -1,8 +1,10 @@
-/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
+/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Mobilint ARIES Open Linux PCIe Driver - Userspace ABI
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
 #ifndef _UAPI_ARIES_OPEN_H_
@@ -28,7 +30,7 @@
 #define ARIES_DRIVER_VERSION_PATCH 0
 #define ARIES_DRIVER_VERSION_REV   1
 
-/* Clean-room FAST_ABI extension version */
+/* FAST_ABI extension version */
 #define ARIES_OPEN_FAST_ABI_VERSION 1
 #define ARIES_OPEN_MAX_BATCH_OPS    32
 
@@ -82,7 +84,7 @@
 #define ARIES_IOC_DMA_FREE             _IOW (ARIES_IOC_MAGIC, 43, aries_dma_memory)
 #define ARIES_IOC_DMA_TRANSACTION      _IOW (ARIES_IOC_MAGIC, 44, aries_dma_job)
 
-/* Clean-room FAST_ABI v1 ioctls */
+/* FAST_ABI v1 ioctls */
 #define ARIES_OPEN_IOC_FAST_INFO       _IOR (ARIES_IOC_MAGIC, 0x80, struct aries_open_fast_info)
 #define ARIES_OPEN_IOC_DMA_POLL        _IOW (ARIES_IOC_MAGIC, 0x81, struct aries_open_dma_poll_job)
 #define ARIES_OPEN_IOC_SUBMIT_BATCH    _IOWR(ARIES_IOC_MAGIC, 0x82, struct aries_open_cq_batch)

@@ -3,6 +3,8 @@
  * Mobilint ARIES Open Linux PCIe Driver - Module Entry & PCI Lifecycle
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
 #include <linux/idr.h>
@@ -15,7 +17,7 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Jiyong Youn <01@0101010101.com>");
-MODULE_DESCRIPTION("Clean-room open Linux PCIe driver for Mobilint ARIES / MLA100 NPU");
+MODULE_DESCRIPTION("Open Linux PCIe driver for Mobilint ARIES / MLA100 NPU");
 MODULE_VERSION("1.15.0-open1");
 
 unsigned int aries_poll_dma_threshold = 65536;

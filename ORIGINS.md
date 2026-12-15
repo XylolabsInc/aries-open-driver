@@ -1,22 +1,22 @@
-# Clean-Room Origins and Provenance
+# Origins and Provenance
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
 
-Every source file in `aries-open-driver` is an original clean-room Linux kernel implementation written from scratch under `GPL-2.0-only`.
+`aries-open-driver` is derived from Mobilint `aries-driver` 1.15 (public package `mobilint-aries-driver`, Copyright (c) 2019- Mobilint Inc., GPL kernel module) plus Xylolabs changes, licensed under `GPL-2.0-only`.
 
-## Reference Sources
+## File Provenance
 
 | File | Provenance |
 |---|---|
-| `uapi/aries_open_uapi.h` | Binary ioctl ABI constants and layout compatible with the public Mobilint ARIES ioctl interface (`github.com/mobilint/mobilint-device-plugin/pkg/plugin/aries/aries_ioctl.go` and the GPL-2.0 Linux kernel driver register/ioctl specification), extended with original `FAST_ABI v1` ioctls (`0x80..0x82`). |
-| `aries_compat.h` | Original Linux 5.15 to 7.0 kernel API compatibility helpers (`class_create`, `pcim_iomap_region`, `dma_max_mapping_size`, `pci_channel_offline`). |
-| `aries_open.h` | Original driver internal structures and MMIO register address constants for the Mobilint ARIES PCIe endpoint and PLDA DMA bridge. |
-| `aries_pci.c` | Original PCIe initialization, BAR mapping, 32-vector/1-vector MSI/MSI-X IRQ dispatch, hotplug-safe MMIO guards, and PMIC telemetry decoding. |
-| `aries_dma.c` | Original 4-channel PLDA SG-DMA engine, 16 MiB descriptor segmentation, swiotlb bounce capping, RCU-protected user buffer table, and clean-room polled DMA fast path (`<= 64 KiB`). |
-| `aries_mm.c` | Original dual red-black tree NPU DDR bank allocator with per-file-descriptor leak-free teardown and OOM-safe rollback. |
-| `aries_core.c` | Original 2-cluster x 5-core FIFO-fair scheduler, debug-counter quiesce verification, batched CQ submission, and process usage snapshots. |
-| `aries_hwmon.c` | Original Linux `hwmon` sensor driver (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`) and sysfs attributes. |
-| `aries_cdev.c` | Original character device file operations and ioctl dispatcher with error-path rollback. |
-| `aries_main.c` | Original PCI driver registration, IDA minor management, PCI error handlers, and power-management callbacks. |
+| `uapi/aries_open_uapi.h` | Derived from Mobilint `aries-driver` 1.15 (`aries_driver_ioctl.h` in public package `mobilint-aries-driver`, GPL kernel module; 13 of 29 ioctls also mirrored in `github.com/mobilint/mobilint-device-plugin/pkg/plugin/aries/aries_ioctl.go`), extended by Xylolabs with `FAST_ABI v1` ioctls (`0x80..0x82`). |
+| `aries_open.h` | Derived from Mobilint `aries-driver` 1.15 hardware/MMIO register definitions and driver structures, restructured and extended by Xylolabs. |
+| `aries_pci.c` | Derived from Mobilint `aries-driver` 1.15 PCIe, MMIO, IRQ, and PMIC telemetry logic, with Xylolabs Linux 5.15 to 7.0 support, hotplug guards, and multi-vector IRQ dispatch. |
+| `aries_dma.c` | Derived from Mobilint `aries-driver` 1.15 PLDA SG-DMA engine and user buffer tracking, extended by Xylolabs with polled DMA fast path (`<= 64 KiB`), 16 MiB descriptor segmentation, and RCU buffer tracking. |
+| `aries_mm.c` | Derived from Mobilint `aries-driver` 1.15 NPU DDR bank layout and ioctl semantics, reimplemented by Xylolabs with dual red-black trees and per-fd teardown. |
+| `aries_core.c` | Derived from Mobilint `aries-driver` 1.15 2-cluster x 5-core scheduling and status/snapshot semantics, extended by Xylolabs with FIFO fairness and batched CQ submission. |
+| `aries_hwmon.c` | Derived from Mobilint `aries-driver` 1.15 sysfs telemetry layout, extended by Xylolabs with Linux `hwmon` sensor integration (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`). |
+| `aries_cdev.c` | Derived from Mobilint `aries-driver` 1.15 character device file operations and ioctl dispatch, extended by Xylolabs with `FAST_ABI v1` ioctls. |
+| `aries_main.c` | Derived from Mobilint `aries-driver` 1.15 PCI module lifecycle and power-management entry points, extended by Xylolabs with IDA minor management and PCI error handlers. |
+| `aries_compat.h` | Xylolabs Linux 5.15 to 7.0 kernel API compatibility helpers (`class_create`, `pcim_iomap_region`, `dma_max_mapping_size`, `pci_channel_offline`). |
 
-No proprietary user-space runtime headers, binaries, or NDA-restricted documentation were copied, linked, or embedded in this repository.
+See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full copyright and GPL-2.0-only terms.

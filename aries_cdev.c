@@ -3,6 +3,8 @@
  * Mobilint ARIES Open Linux PCIe Driver - Character Device & ioctl Dispatch
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
 #include <linux/cdev.h>
@@ -458,7 +460,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		return aries_dma_exec_job(afp, &job, false, false, 0);
 	}
 
-	/* Clean-room FAST_ABI v1 ioctls */
+	/* FAST_ABI v1 ioctls */
 	case ARIES_OPEN_IOC_FAST_INFO:
 		return handle_fast_info(adev, arg);
 

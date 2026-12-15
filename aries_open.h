@@ -3,6 +3,8 @@
  * Mobilint ARIES Open Linux PCIe Driver - Internal Definitions
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
 #ifndef _ARIES_OPEN_H_

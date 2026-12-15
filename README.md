@@ -64,9 +64,11 @@ On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/
 
 ## License
 
-`GPL-2.0-only`. See [LICENSE](LICENSE) and [ORIGINS.md](ORIGINS.md).
+`GPL-2.0-only`. See [LICENSE](LICENSE), [NOTICE](NOTICE), and [ORIGINS.md](ORIGINS.md).
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+
+Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver), Copyright (c) 2019- Mobilint Inc., GPL kernel module.
 
 ## Trademarks
 

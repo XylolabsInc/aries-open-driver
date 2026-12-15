@@ -3,6 +3,8 @@
  * Mobilint ARIES Open Linux PCIe Driver - PCIe, MMIO, IRQ, and Telemetry
  *
  * Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.)
+ * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
 #include <linux/delay.h>
