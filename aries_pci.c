@@ -97,14 +97,9 @@ union aries_reg_pmic {
 
 u32 aries_breg_read(struct aries_open_dev *adev, enum aries_bridge_reg reg)
 {
-	u32 val;
-
 	if (!adev->bar_dma || atomic_read(&adev->removing))
 		return ARIES_INVALID_MMIO_VAL;
-	val = ioread32(adev->bar_dma + ((size_t)reg * 4));
-	if (unlikely(val == ARIES_INVALID_MMIO_VAL && !aries_open_pci_online(adev->pdev)))
-		return ARIES_INVALID_MMIO_VAL;
-	return val;
+	return ioread32(adev->bar_dma + ((size_t)reg * 4));
 }
 
 void aries_breg_write(struct aries_open_dev *adev, u32 val, enum aries_bridge_reg reg)
@@ -117,14 +112,10 @@ void aries_breg_write(struct aries_open_dev *adev, u32 val, enum aries_bridge_re
 u32 aries_dreg_read(struct aries_open_dev *adev, enum aries_dma_chan chan, enum aries_dma_reg reg)
 {
 	size_t idx = (size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 + (size_t)reg;
-	u32 val;
 
 	if (!adev->bar_dma || atomic_read(&adev->removing))
 		return ARIES_INVALID_MMIO_VAL;
-	val = ioread32(adev->bar_dma + idx * 4);
-	if (unlikely(val == ARIES_INVALID_MMIO_VAL && !aries_open_pci_online(adev->pdev)))
-		return ARIES_INVALID_MMIO_VAL;
-	return val;
+	return ioread32(adev->bar_dma + idx * 4);
 }
 
 void aries_dreg_write(struct aries_open_dev *adev, u32 val, enum aries_dma_chan chan,
@@ -169,8 +160,6 @@ u32 aries_npu_read32(struct aries_open_dev *adev, u64 phys_off)
 		return 0xDEADC0DEU;
 	}
 
-	if (unlikely(val == ARIES_INVALID_MMIO_VAL && !aries_open_pci_online(adev->pdev)))
-		return ARIES_INVALID_MMIO_VAL;
 	return val;
 }
 
@@ -571,14 +560,18 @@ int aries_tel_power(struct aries_open_dev *adev, enum aries_power_metric metric,
 	return 0;
 }
 
-/* Interrupt handling (supports 1-vector MSI and 32-vector MSI/MSI-X) */
-static irqreturn_t aries_irq_hard_single(int irq, void *data)
+/* Direct hard-IRQ handlers (supports 1-vector MSI and 32-vector MSI/MSI-X) */
+static irqreturn_t aries_irq_single(int irq, void *data)
 {
 	struct aries_open_dev *adev = data;
+	irqreturn_t ret = IRQ_NONE;
+	bool mmio_dead = false;
+	bool pending_after_budget = false;
 	u32 status;
+	int loops;
 
 	(void)irq;
-	if (atomic_read(&adev->removing))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -586,24 +579,8 @@ static irqreturn_t aries_irq_hard_single(int irq, void *data)
 		return IRQ_NONE;
 
 	aries_breg_write(adev, 0, ARIES_BREG_IMASK_HOST);
-	return IRQ_WAKE_THREAD;
-}
 
-static irqreturn_t aries_irq_thread_single(int irq, void *data)
-{
-	struct aries_open_dev *adev = data;
-	irqreturn_t ret = IRQ_HANDLED;
-	int loops;
-
-	(void)irq;
-	if (atomic_read(&adev->removing))
-		return IRQ_NONE;
-
-	for (loops = 0; loops < 64; loops++) {
-		u32 status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
-
-		if (status == ARIES_INVALID_MMIO_VAL)
-			break;
+	for (loops = 0; loops < 32; loops++) {
 		status &= ARIES_IMASK_HOST_ACTIVE;
 		if (!status)
 			break;
@@ -611,34 +588,58 @@ static irqreturn_t aries_irq_thread_single(int irq, void *data)
 		/* W1C only handled interrupt bits */
 		aries_breg_write(adev, status, ARIES_BREG_ISTATUS_HOST);
 
-		if (status & ARIES_IMASK_HOST_DMA) {
+		if (status & ARIES_IMASK_HOST_DMA)
 			aries_dma_irq_notify(adev, status);
-			ret = IRQ_HANDLED;
-		}
-		if (status & BIT(24)) {
+		if (status & BIT(24))
 			aries_core_irq_notify(adev);
-			ret = IRQ_HANDLED;
+		ret = IRQ_HANDLED;
+
+		status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
+		if (status == ARIES_INVALID_MMIO_VAL) {
+			mmio_dead = true;
+			break;
 		}
 	}
 
-	if (!atomic_read(&adev->removing)) {
-		u32 tail;
+	if (mmio_dead || atomic_read(&adev->removing))
+		return ret;
 
-		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
-		/* Final check in case an edge latched right before unmask */
-		tail = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
-		if (tail != ARIES_INVALID_MMIO_VAL && (tail & ARIES_IMASK_HOST_ACTIVE)) {
-			tail &= ARIES_IMASK_HOST_ACTIVE;
-			aries_breg_write(adev, tail, ARIES_BREG_ISTATUS_HOST);
-			if (tail & ARIES_IMASK_HOST_DMA) {
-				aries_dma_irq_notify(adev, tail);
-				ret = IRQ_HANDLED;
-			}
-			if (tail & BIT(24)) {
-				aries_core_irq_notify(adev);
-				ret = IRQ_HANDLED;
-			}
+	if (loops == 32 && (status & ARIES_IMASK_HOST_ACTIVE))
+		pending_after_budget = true;
+
+	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
+
+	/* Bounded tail drain for edges latched across unmask (also flushes posted W1C) */
+	for (loops = 0; loops < 16; loops++) {
+		u32 tail = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
+
+		if (tail == ARIES_INVALID_MMIO_VAL) {
+			mmio_dead = true;
+			break;
 		}
+		tail &= ARIES_IMASK_HOST_ACTIVE;
+		if (!tail) {
+			pending_after_budget = false;
+			break;
+		}
+		aries_breg_write(adev, tail, ARIES_BREG_ISTATUS_HOST);
+		if (tail & ARIES_IMASK_HOST_DMA)
+			aries_dma_irq_notify(adev, tail);
+		if (tail & BIT(24))
+			aries_core_irq_notify(adev);
+		ret = IRQ_HANDLED;
+		if (loops == 15)
+			pending_after_budget = true;
+	}
+
+	/*
+	 * If a loop budget expired while sources remain asserted, toggle
+	 * IMASK_HOST 0 -> ACTIVE so a PLDA 1-vector edge-MSI OR-gate re-arms.
+	 */
+	if (pending_after_budget && !mmio_dead && !atomic_read(&adev->removing)) {
+		aries_breg_write(adev, 0, ARIES_BREG_IMASK_HOST);
+		(void)aries_breg_read(adev, ARIES_BREG_IMASK_HOST);
+		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
 	}
 
 	return ret;
@@ -651,7 +652,7 @@ static irqreturn_t aries_irq_dma_vec(int irq, void *data)
 	u32 status;
 
 	(void)irq;
-	if (atomic_read(&adev->removing))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -666,13 +667,13 @@ static irqreturn_t aries_irq_dma_vec(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static irqreturn_t aries_irq_npu_hard(int irq, void *data)
+static irqreturn_t aries_irq_npu_vec(int irq, void *data)
 {
 	struct aries_open_dev *adev = data;
 	u32 status;
 
 	(void)irq;
-	if (atomic_read(&adev->removing))
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -680,17 +681,6 @@ static irqreturn_t aries_irq_npu_hard(int irq, void *data)
 		return IRQ_NONE;
 
 	aries_breg_write(adev, BIT(24), ARIES_BREG_ISTATUS_HOST);
-	return IRQ_WAKE_THREAD;
-}
-
-static irqreturn_t aries_irq_npu_thread(int irq, void *data)
-{
-	struct aries_open_dev *adev = data;
-
-	(void)irq;
-	if (atomic_read(&adev->removing))
-		return IRQ_NONE;
-
 	aries_core_irq_notify(adev);
 	return IRQ_HANDLED;
 }
@@ -799,6 +789,41 @@ static void release_requested_irqs(struct aries_open_dev *adev)
 
 			pci_free_irq(adev->pdev, (unsigned int)v, cookie);
 			adev->irq_requested[v] = false;
+			adev->irq_disabled[v] = false;
+		}
+	}
+}
+
+void aries_pci_sync_irqs(struct aries_open_dev *adev)
+{
+	int v;
+
+	for (v = 0; v < 32; v++) {
+		if (adev->irq_requested[v])
+			synchronize_irq(pci_irq_vector(adev->pdev, (unsigned int)v));
+	}
+}
+
+static void disable_requested_irqs(struct aries_open_dev *adev)
+{
+	int v;
+
+	for (v = 0; v < 32; v++) {
+		if (adev->irq_requested[v] && !adev->irq_disabled[v]) {
+			disable_irq(pci_irq_vector(adev->pdev, (unsigned int)v));
+			adev->irq_disabled[v] = true;
+		}
+	}
+}
+
+static void enable_requested_irqs(struct aries_open_dev *adev)
+{
+	int v;
+
+	for (v = 0; v < 32; v++) {
+		if (adev->irq_requested[v] && adev->irq_disabled[v]) {
+			adev->irq_disabled[v] = false;
+			enable_irq(pci_irq_vector(adev->pdev, (unsigned int)v));
 		}
 	}
 }
@@ -988,13 +1013,13 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 			adev->irq_requested[vec] = true;
 		}
 
-		ret = pci_request_irq(pdev, 24, aries_irq_npu_hard, aries_irq_npu_thread, adev,
+		ret = pci_request_irq(pdev, 24, aries_irq_npu_vec, NULL, adev,
 				      "aries%d-npu", adev->index);
 		if (ret < 0)
 			goto err_irqs;
 		adev->irq_requested[24] = true;
 	} else {
-		ret = pci_request_irq(pdev, 0, aries_irq_hard_single, aries_irq_thread_single,
+		ret = pci_request_irq(pdev, 0, aries_irq_single, NULL,
 				      adev, "aries%d", adev->index);
 		if (ret < 0)
 			goto err_irqs;
@@ -1002,9 +1027,13 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 	}
 
 	/* Capture initial toggle bitmap BEFORE enabling host interrupts */
-	mutex_lock(&adev->ts_lock);
-	adev->npu_done_prev = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
-	mutex_unlock(&adev->ts_lock);
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&adev->done_lock, flags);
+		adev->npu_done_prev = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
+		spin_unlock_irqrestore(&adev->done_lock, flags);
+	}
 	adev->fw_pre_1_2_4 = fw_is_pre_1_2_4(adev);
 	adev->signal_mode = fw_at_least(adev, 0, 12) ? ARIES_SIG_INTERRUPT : ARIES_SIG_POLL;
 
@@ -1037,16 +1066,20 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 {
 	struct pci_dev *pdev = adev->pdev;
 
+	atomic_set(&adev->removing, 1);
+
+	if (adev->bar_dma && aries_open_pci_online(pdev))
+		iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
+
+	release_requested_irqs(adev);
+
+	/* Re-mask and W1C once zero handlers can race IMASK_HOST */
 	if (adev->bar_dma && aries_open_pci_online(pdev)) {
 		iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
 		iowrite32(ARIES_IMASK_HOST_ACTIVE,
 			  adev->bar_dma + (size_t)ARIES_BREG_ISTATUS_HOST * 4);
-	}
-
-	release_requested_irqs(adev);
-
-	if (adev->bar_dma && aries_open_pci_online(pdev))
 		aries_dma_stop_all(adev);
+	}
 
 	pci_clear_master(pdev);
 
@@ -1081,6 +1114,7 @@ void aries_pci_hw_suspend(struct aries_open_dev *adev)
 	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return;
 	adev->imask_saved = ARIES_IMASK_HOST_ACTIVE;
+	disable_requested_irqs(adev);
 	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 }
@@ -1088,14 +1122,16 @@ void aries_pci_hw_suspend(struct aries_open_dev *adev)
 void aries_pci_hw_resume(struct aries_open_dev *adev)
 {
 	u32 mask = adev->imask_saved ? adev->imask_saved : ARIES_IMASK_HOST_ACTIVE;
+	unsigned long flags;
 
 	if (!aries_open_pci_online(adev->pdev))
 		return;
-	mutex_lock(&adev->ts_lock);
+	spin_lock_irqsave(&adev->done_lock, flags);
 	adev->npu_done_prev = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
-	mutex_unlock(&adev->ts_lock);
+	spin_unlock_irqrestore(&adev->done_lock, flags);
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 	aries_breg_write(adev, mask, ARIES_BREG_IMASK_HOST);
+	enable_requested_irqs(adev);
 }
 
 static void aries_vma_open(struct vm_area_struct *vma)

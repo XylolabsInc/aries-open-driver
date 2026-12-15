@@ -196,7 +196,7 @@ static ssize_t aries_cdev_rw(struct file *filp, char __user *buf, size_t count,
 		return -EACCES;
 
 	down_read(&adev->io_sem);
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
 		up_read(&adev->io_sem);
 		return -ENODEV;
 	}
@@ -305,11 +305,12 @@ static long handle_get_monitor_info(struct aries_open_dev *adev, unsigned long a
 		kvfree(ring_copy);
 		return -ENODEV;
 	}
+	aries_core_flush_ts_locked(adev);
 	memcpy(head_copy, adev->ts_head, sizeof(head_copy));
 	memcpy(ring_copy, adev->ts_ring, ring_bytes);
 	mutex_unlock(&adev->ts_lock);
 
-	/* Copy to userspace strictly outside ts_lock to avoid IRQ thread stalls */
+	/* Copy to userspace strictly outside ts_lock */
 	if (copy_to_user(ureq->idx_head, head_copy, sizeof(head_copy)) ||
 	    copy_to_user((void __user *)req.npu_ts_us, ring_copy, ring_bytes))
 		ret = -EFAULT;
@@ -414,6 +415,8 @@ static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cm
 	case ARIES_IOC_GET_CLOCK_NOC:
 		return aries_tel_clock_noc(adev);
 	case ARIES_IOC_GET_CRC:
+		if (!aries_open_pci_online(adev->pdev))
+			return -ENODEV;
 		return (long)aries_tel_fw_crc(adev);
 	case ARIES_IOC_GET_TOTAL_POWER:
 		return aries_tel_power(adev, ARIES_PWR_MW, false);
@@ -590,7 +593,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	long ret;
 
 	down_read(&adev->io_sem);
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
 		up_read(&adev->io_sem);
 		return -ENODEV;
 	}

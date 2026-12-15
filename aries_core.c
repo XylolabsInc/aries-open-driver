@@ -11,6 +11,8 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
+#include <linux/processor.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 
@@ -34,6 +36,8 @@ int aries_core_init(struct aries_open_dev *adev)
 	int i;
 
 	mutex_init(&adev->cores.lock);
+	spin_lock_init(&adev->done_lock);
+	adev->end_ts_pending_mask = 0;
 	init_waitqueue_head(&adev->cores.waitq);
 	atomic64_set(&adev->cores.avail_seq, 0);
 	adev->cores.global_lock_count = 0;
@@ -43,6 +47,7 @@ int aries_core_init(struct aries_open_dev *adev)
 		INIT_LIST_HEAD(&adev->cores.slots[i].waiters);
 		adev->cores.slots[i].state = ARIES_CORE_IDLE;
 		adev->cores.slots[i].nr_infers = 0;
+		adev->cores.slots[i].last_done_ts_us = 0;
 		adev->cores.slots[i].owner = NULL;
 		adev->cores.slots[i].lock_count = 0;
 	}
@@ -69,16 +74,13 @@ void aries_core_destroy(struct aries_open_dev *adev)
 	mutex_destroy(&adev->cores.lock);
 }
 
-static void record_begin_ts(struct aries_open_dev *adev, int seq)
+static void record_begin_ts_locked(struct aries_open_dev *adev, int seq, s64 now)
 {
-	s64 now = ktime_to_us(ktime_get());
 	int head, j;
 
-	mutex_lock(&adev->ts_lock);
-	if (!adev->ts_ring) {
-		mutex_unlock(&adev->ts_lock);
+	if (!adev->ts_ring)
 		return;
-	}
+
 	head = adev->ts_head[seq];
 	adev->ts_ring[seq * TOTAL_TIME_QUEUE_ENTRIES + head].begin_time_us = now;
 	adev->ts_ring[seq * TOTAL_TIME_QUEUE_ENTRIES + head].pid = current->tgid;
@@ -92,7 +94,6 @@ static void record_begin_ts(struct aries_open_dev *adev, int seq)
 			adev->ts_ring[loc * TOTAL_TIME_QUEUE_ENTRIES + lh].pid = current->tgid;
 		}
 	}
-	mutex_unlock(&adev->ts_lock);
 }
 
 static void record_end_ts_locked(struct aries_open_dev *adev, int seq, s64 now)
@@ -117,6 +118,34 @@ static void record_end_ts_locked(struct aries_open_dev *adev, int seq, s64 now)
 	}
 }
 
+/* Caller must hold adev->ts_lock. */
+void aries_core_flush_ts_locked(struct aries_open_dev *adev)
+{
+	s64 pending_ts[ARIES_NUM_ALL_CORES];
+	unsigned long flags;
+	u32 pending_mask;
+	int i;
+
+	spin_lock_irqsave(&adev->done_lock, flags);
+	pending_mask = adev->end_ts_pending_mask;
+	if (pending_mask) {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (pending_mask & BIT(i))
+				pending_ts[i] = adev->cores.slots[i].last_done_ts_us;
+		}
+		adev->end_ts_pending_mask = 0;
+	}
+	spin_unlock_irqrestore(&adev->done_lock, flags);
+
+	if (!pending_mask || !adev->ts_ring)
+		return;
+
+	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+		if (pending_mask & BIT(i))
+			record_end_ts_locked(adev, i, pending_ts[i]);
+	}
+}
+
 void aries_core_wake_all(struct aries_open_dev *adev)
 {
 	int i;
@@ -126,45 +155,47 @@ void aries_core_wake_all(struct aries_open_dev *adev)
 		wake_up_interruptible_all(&adev->cores.slots[i].waitq);
 }
 
-void aries_core_irq_notify(struct aries_open_dev *adev)
+int aries_core_irq_notify(struct aries_open_dev *adev)
 {
-	u32 toggle, diff;
+	unsigned long flags;
+	u32 toggle, diff, completed_mask = 0;
 	s64 now;
-	bool any_done = false;
 	int i;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
-		return;
+	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
+		return -ENODEV;
 
-	mutex_lock(&adev->ts_lock);
+	spin_lock_irqsave(&adev->done_lock, flags);
 	toggle = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
 	if (toggle == 0xFFFFFFFFU) {
-		mutex_unlock(&adev->ts_lock);
-		return;
+		spin_unlock_irqrestore(&adev->done_lock, flags);
+		return -ENODEV;
 	}
 
 	diff = toggle ^ adev->npu_done_prev;
 	adev->npu_done_prev = toggle;
-	if (!diff) {
-		mutex_unlock(&adev->ts_lock);
-		return;
-	}
-
-	now = ktime_to_us(ktime_get());
-	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
-		if ((diff & BIT(i)) && !aries_core_is_done(adev, i)) {
-			WRITE_ONCE(adev->cores.slots[i].state, ARIES_CORE_DONE);
-			wake_up_interruptible(&adev->cores.slots[i].waitq);
-			record_end_ts_locked(adev, i, now);
-			any_done = true;
+	if (diff) {
+		now = ktime_to_us(ktime_get());
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if ((diff & BIT(i)) && !aries_core_is_done(adev, i)) {
+				adev->cores.slots[i].last_done_ts_us = now;
+				adev->end_ts_pending_mask |= BIT(i);
+				smp_store_release(&adev->cores.slots[i].state, ARIES_CORE_DONE);
+				completed_mask |= BIT(i);
+			}
 		}
 	}
-	mutex_unlock(&adev->ts_lock);
+	spin_unlock_irqrestore(&adev->done_lock, flags);
 
-	if (any_done) {
+	if (completed_mask) {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (completed_mask & BIT(i))
+				wake_up_interruptible(&adev->cores.slots[i].waitq);
+		}
 		atomic64_inc(&adev->cores.avail_seq);
 		wake_up_interruptible_all(&adev->cores.waitq);
 	}
+	return 0;
 }
 
 static bool validate_lock_request(const struct aries_core_selection *sel, u32 mode)
@@ -354,16 +385,19 @@ static void core_soft_reset_pulse(struct aries_open_dev *adev, int cl, int hc)
 	(void)aries_core_read_control(adev, cl, hc);
 }
 
-static void sync_core_done_toggle_bit(struct aries_open_dev *adev, int seq)
+static void reset_core_slot_idle(struct aries_open_dev *adev, int seq)
 {
+	unsigned long flags;
 	u32 cur_toggle;
 
-	mutex_lock(&adev->ts_lock);
+	spin_lock_irqsave(&adev->done_lock, flags);
 	cur_toggle = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
 	if (cur_toggle != 0xFFFFFFFFU)
 		adev->npu_done_prev = (adev->npu_done_prev & ~BIT(seq)) |
 				      (cur_toggle & BIT(seq));
-	mutex_unlock(&adev->ts_lock);
+	adev->end_ts_pending_mask &= ~BIT(seq);
+	smp_store_release(&adev->cores.slots[seq].state, ARIES_CORE_IDLE);
+	spin_unlock_irqrestore(&adev->done_lock, flags);
 }
 
 static bool sample_cores_idle(struct aries_open_dev *adev,
@@ -435,7 +469,7 @@ static void stop_and_quiesce_cores(struct aries_open_dev *adev,
 	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
 		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 			if (sel->cores[i]) {
-				WRITE_ONCE(adev->cores.slots[i].state, ARIES_CORE_IDLE);
+				smp_store_release(&adev->cores.slots[i].state, ARIES_CORE_IDLE);
 				wake_up_interruptible(&adev->cores.slots[i].waitq);
 			}
 		}
@@ -494,8 +528,7 @@ static void stop_and_quiesce_cores(struct aries_open_dev *adev,
 			for (j = 0; j < ARIES_LOCAL_CORES_PER_CL; j++)
 				core_soft_reset_pulse(adev, cl, j);
 		}
-		sync_core_done_toggle_bit(adev, i);
-		WRITE_ONCE(adev->cores.slots[i].state, ARIES_CORE_IDLE);
+		reset_core_slot_idle(adev, i);
 		wake_up_interruptible(&adev->cores.slots[i].waitq);
 	}
 
@@ -514,6 +547,7 @@ static void record_missing_end_ts(struct aries_open_dev *adev,
 		mutex_unlock(&adev->ts_lock);
 		return;
 	}
+	aries_core_flush_ts_locked(adev);
 	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 		int cur, prev;
 		s64 b_prev, b_cur, e_cur;
@@ -589,14 +623,35 @@ long aries_core_unlock_all(struct aries_open_dev *adev, struct aries_open_file *
 	return any ? aries_core_unlock(adev, &sel, afp) : 0;
 }
 
+static inline int flush_active_clusters(struct aries_open_dev *adev,
+					const int last_hc[ARIES_NUM_CLUSTERS])
+{
+	int cl;
+
+	if (atomic_read(&adev->removing))
+		return -ENODEV;
+	for (cl = 0; cl < ARIES_NUM_CLUSTERS; cl++) {
+		if (last_hc[cl] >= 0 &&
+		    aries_core_read_control(adev, cl, last_hc[cl]) == 0xFFFFFFFFU)
+			return -ENODEV;
+	}
+	return 0;
+}
+
 static long submit_cores_internal(struct aries_open_dev *adev,
 				  const struct aries_core_selection *sel,
 				  bool use_cq, u32 cq_val,
 				  struct aries_open_file *afp)
 {
+	int last_hc[ARIES_NUM_CLUSTERS] = { -1, -1 };
+	s64 pending_ts[ARIES_NUM_ALL_CORES];
+	u32 sel_mask = 0, pending_mask = 0;
+	u32 cur_toggle;
+	unsigned long flags;
+	s64 now;
 	int i;
 
-	if (!aries_open_pci_online(adev->pdev))
+	if (!aries_open_pci_online_fast(adev->pdev))
 		return -ENODEV;
 
 	mutex_lock(&adev->cores.lock);
@@ -611,48 +666,138 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 			mutex_unlock(&adev->cores.lock);
 			return -EBUSY;
 		}
+		sel_mask |= BIT(i);
+		last_hc[aries_seq_cluster(i)] = aries_seq_hw_core(i);
 	}
 
-	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
-		int cl, hc;
+	if (!sel_mask) {
+		mutex_unlock(&adev->cores.lock);
+		return 0;
+	}
 
-		if (!sel->cores[i])
-			continue;
+	/*
+	 * Sync toggle bits, harvest deferred IRQ end timestamps, mark selected
+	 * slots RUNNING, and record begin timestamps in one batched critical
+	 * section (lock order: cores.lock -> ts_lock -> done_lock).
+	 */
+	mutex_lock(&adev->ts_lock);
+	spin_lock_irqsave(&adev->done_lock, flags);
+	cur_toggle = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
+	if (cur_toggle == 0xFFFFFFFFU) {
+		spin_unlock_irqrestore(&adev->done_lock, flags);
+		mutex_unlock(&adev->ts_lock);
+		mutex_unlock(&adev->cores.lock);
+		return -ENODEV;
+	}
+	adev->npu_done_prev = (adev->npu_done_prev & ~sel_mask) | (cur_toggle & sel_mask);
 
-		cl = aries_seq_cluster(i);
-		hc = aries_seq_hw_core(i);
-
-		/* Sync only this core's toggle bit so a stale prior toggle cannot race */
-		sync_core_done_toggle_bit(adev, i);
-		WRITE_ONCE(adev->cores.slots[i].state, ARIES_CORE_RUNNING);
-		adev->cores.slots[i].nr_infers++;
-		record_begin_ts(adev, i);
-
-		if (use_cq) {
-			aries_core_write_control(adev, cl, hc, 0x80);
-			(void)aries_core_read_control(adev, cl, hc);
-			udelay(1);
-			aries_core_write_cmd_in(adev, cl, hc, 0x88);
-			aries_core_write_cmd_in(adev, cl, hc, 0xC1);
-			aries_core_write_cmd_in(adev, cl, hc, cq_val);
-			aries_core_write_cmd_in(adev, cl, hc, 0x00);
-			(void)aries_core_read_control(adev, cl, hc);
-		} else {
-			aries_core_write_control(adev, cl, hc, 0x08);
-			(void)aries_core_read_control(adev, cl, hc);
-			udelay(1);
-			aries_core_write_control(adev, cl, hc, 0x01);
-			(void)aries_core_read_control(adev, cl, hc);
-			udelay(1);
-			aries_core_write_control(adev, cl, hc, 0x00);
-			(void)aries_core_read_control(adev, cl, hc);
+	pending_mask = adev->end_ts_pending_mask;
+	if (pending_mask) {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (pending_mask & BIT(i))
+				pending_ts[i] = adev->cores.slots[i].last_done_ts_us;
 		}
+		adev->end_ts_pending_mask = 0;
+	}
+	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+		if (sel_mask & BIT(i)) {
+			WRITE_ONCE(adev->cores.slots[i].state, ARIES_CORE_RUNNING);
+			adev->cores.slots[i].nr_infers++;
+		}
+	}
+	spin_unlock_irqrestore(&adev->done_lock, flags);
+
+	if (adev->ts_ring) {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (pending_mask & BIT(i))
+				record_end_ts_locked(adev, i, pending_ts[i]);
+		}
+		now = ktime_to_us(ktime_get());
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				record_begin_ts_locked(adev, i, now);
+		}
+	}
+	mutex_unlock(&adev->ts_lock);
+
+	/*
+	 * Vectorized multi-pass launch across all selected cores: one BAR2
+	 * readback per active cluster + single udelay(1) per phase removes
+	 * O(N) inter-core launch skew while preserving posted-write ordering.
+	 */
+	if (use_cq) {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				aries_core_write_control(adev, aries_seq_cluster(i),
+							 aries_seq_hw_core(i), 0x80);
+		}
+		if (flush_active_clusters(adev, last_hc) < 0)
+			goto err_launch_enodev;
+		udelay(1);
+
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i)) {
+				int cl = aries_seq_cluster(i);
+				int hc = aries_seq_hw_core(i);
+
+				aries_core_write_cmd_in(adev, cl, hc, 0x88);
+				aries_core_write_cmd_in(adev, cl, hc, 0xC1);
+				aries_core_write_cmd_in(adev, cl, hc, cq_val);
+				aries_core_write_cmd_in(adev, cl, hc, 0x00);
+			}
+		}
+		if (flush_active_clusters(adev, last_hc) < 0)
+			goto err_launch_enodev;
+	} else {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				aries_core_write_control(adev, aries_seq_cluster(i),
+							 aries_seq_hw_core(i), 0x08);
+		}
+		if (flush_active_clusters(adev, last_hc) < 0)
+			goto err_launch_enodev;
+		udelay(1);
+
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				aries_core_write_control(adev, aries_seq_cluster(i),
+							 aries_seq_hw_core(i), 0x01);
+		}
+		if (flush_active_clusters(adev, last_hc) < 0)
+			goto err_launch_enodev;
+		udelay(1);
+
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				aries_core_write_control(adev, aries_seq_cluster(i),
+							 aries_seq_hw_core(i), 0x00);
+		}
+		if (flush_active_clusters(adev, last_hc) < 0)
+			goto err_launch_enodev;
 	}
 	mutex_unlock(&adev->cores.lock);
 
 	if (afp->proc)
 		atomic_inc(&afp->proc->infer_count);
 	return 0;
+
+err_launch_enodev:
+	spin_lock_irqsave(&adev->done_lock, flags);
+	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+		if (sel_mask & BIT(i)) {
+			adev->end_ts_pending_mask &= ~BIT(i);
+			smp_store_release(&adev->cores.slots[i].state, ARIES_CORE_IDLE);
+		}
+	}
+	spin_unlock_irqrestore(&adev->done_lock, flags);
+	mutex_unlock(&adev->cores.lock);
+	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+		if (sel_mask & BIT(i))
+			wake_up_interruptible(&adev->cores.slots[i].waitq);
+	}
+	atomic64_inc(&adev->cores.avail_seq);
+	wake_up_interruptible_all(&adev->cores.waitq);
+	return -ENODEV;
 }
 
 long aries_core_post_infer(struct aries_open_dev *adev,
@@ -675,10 +820,12 @@ static void log_wait_timeout_diag(struct aries_open_dev *adev, int seq)
 	int hc = aries_seq_hw_core(seq);
 	u32 toggle, prev, istatus, imask, clk_top, clk_sub, cl0_irq, cl1_irq, core_st, core_ctl;
 
-	mutex_lock(&adev->ts_lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&adev->done_lock, flags);
 	prev = adev->npu_done_prev;
 	toggle = aries_npu_read32(adev, ARIES_REG_NPU_DONE_TOGGLE);
-	mutex_unlock(&adev->ts_lock);
+	spin_unlock_irqrestore(&adev->done_lock, flags);
 
 	istatus = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
 	imask = aries_breg_read(adev, ARIES_BREG_IMASK_HOST);
@@ -699,11 +846,14 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 			  const struct aries_core_selection_with_timeout *req,
 			  struct aries_open_file *afp)
 {
-	ktime_t deadline;
+	ktime_t now, deadline, poll_end = 0;
+	s64 timeout_ms;
+	u32 poll_us;
 	int i;
 
 	if (req->timeout_ms < 0)
 		return -EINVAL;
+	timeout_ms = min_t(s64, (s64)req->timeout_ms, (s64)UINT_MAX);
 
 	mutex_lock(&adev->cores.lock);
 	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
@@ -714,12 +864,20 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 	}
 	mutex_unlock(&adev->cores.lock);
 
-	if (adev->signal_mode == ARIES_SIG_POLL)
-		deadline = ktime_add_ms(ktime_get(),
-					min_t(s64, (s64)req->timeout_ms,
-					      ARIES_CORE_POLL_WAIT_MAX_MS));
-	else
-		deadline = ktime_add_ms(ktime_get(), (s64)req->timeout_ms);
+	now = ktime_get();
+	if (adev->signal_mode == ARIES_SIG_POLL) {
+		deadline = ktime_add_ms(now, (u64)min_t(s64, timeout_ms,
+							ARIES_CORE_POLL_WAIT_MAX_MS));
+		poll_us = 0;
+	} else {
+		deadline = ktime_add_ms(now, (u64)timeout_ms);
+		poll_us = min(READ_ONCE(aries_core_wait_poll_us), ARIES_CORE_WAIT_POLL_MAX_US);
+		if (poll_us > 0) {
+			poll_end = ktime_add_us(now, poll_us);
+			if (ktime_after(poll_end, deadline))
+				poll_end = deadline;
+		}
+	}
 
 	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 		if (!req->selection.cores[i])
@@ -728,9 +886,11 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 		if (adev->signal_mode == ARIES_SIG_POLL) {
 			while (!aries_core_is_done(adev, i)) {
 				if (atomic_read(&adev->removing) ||
+				    !aries_open_pci_online_fast(adev->pdev))
+					return -ENODEV;
+				if (aries_core_irq_notify(adev) == -ENODEV &&
 				    !aries_open_pci_online(adev->pdev))
 					return -ENODEV;
-				aries_core_irq_notify(adev);
 				if (aries_core_is_done(adev, i))
 					break;
 				if (signal_pending(current))
@@ -744,31 +904,50 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 			continue;
 		}
 
+		if (poll_us > 0 && !aries_core_is_done(adev, i)) {
+			while (!aries_core_is_done(adev, i)) {
+				if (atomic_read(&adev->removing) ||
+				    !aries_open_pci_online_fast(adev->pdev))
+					return -ENODEV;
+				if (signal_pending(current))
+					return -ERESTARTSYS;
+				if (need_resched())
+					break;
+				if (ktime_after(ktime_get(), poll_end))
+					break;
+				cpu_relax();
+			}
+		}
+
 		if (!aries_core_is_done(adev, i)) {
-			s64 rem_ms = ktime_ms_delta(deadline, ktime_get());
-			unsigned long wait_jiffies;
-			long rem;
+			s64 rem_ns = ktime_to_ns(ktime_sub(deadline, ktime_get()));
 
-			if (rem_ms <= 0)
-				wait_jiffies = 1;
-			else
-				wait_jiffies = msecs_to_jiffies((u64)min_t(s64, rem_ms,
-									   (s64)UINT_MAX));
-			if (wait_jiffies == 0)
-				wait_jiffies = 1;
+			if (rem_ns > 0) {
+				u64 rem_ms = min_t(u64,
+						   DIV_ROUND_UP_ULL((u64)rem_ns, NSEC_PER_MSEC),
+						   (u64)UINT_MAX);
+				unsigned long wait_jiffies = max(1UL, msecs_to_jiffies(rem_ms));
+				long rem;
 
-			rem = wait_event_interruptible_timeout(
-				adev->cores.slots[i].waitq,
-				aries_core_is_done(adev, i) || atomic_read(&adev->removing) ||
-				!aries_open_pci_online(adev->pdev),
-				wait_jiffies);
-			if (rem < 0)
-				return rem;
-			if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
-				return -ENODEV;
+				rem = wait_event_interruptible_timeout(
+					adev->cores.slots[i].waitq,
+					aries_core_is_done(adev, i) ||
+					atomic_read(&adev->removing) ||
+					!aries_open_pci_online_fast(adev->pdev),
+					wait_jiffies);
+				if (rem < 0)
+					return rem;
+				if (atomic_read(&adev->removing) ||
+				    !aries_open_pci_online_fast(adev->pdev))
+					return -ENODEV;
+			}
 			if (!aries_core_is_done(adev, i)) {
+				int notify_rc;
+
 				log_wait_timeout_diag(adev, i);
-				aries_core_irq_notify(adev);
+				notify_rc = aries_core_irq_notify(adev);
+				if (notify_rc == -ENODEV && !aries_open_pci_online(adev->pdev))
+					return -ENODEV;
 				if (!aries_core_is_done(adev, i))
 					return -ETIMEDOUT;
 				dev_warn_ratelimited(&adev->pdev->dev,

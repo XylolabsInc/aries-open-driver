@@ -63,4 +63,15 @@ static inline bool aries_open_pci_online(struct pci_dev *pdev)
 	return pci_device_is_present(pdev);
 }
 
+/*
+ * Lockless, hard-IRQ-safe online check for data/control hot paths.
+ * Avoids a synchronous PCIe config-space read (pci_device_is_present) on every
+ * ioctl, DMA, and IRQ; surprise removal is caught by 0xFFFFFFFF MMIO checks
+ * and AER/disconnect state transitions.
+ */
+static inline bool aries_open_pci_online_fast(struct pci_dev *pdev)
+{
+	return pdev && !pci_channel_offline(pdev);
+}
+
 #endif /* _ARIES_COMPAT_H_ */
