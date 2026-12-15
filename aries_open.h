@@ -359,6 +359,8 @@ struct aries_open_dev {
 	u32 npu_done_prev;
 	u32 imask_saved;
 	atomic_t removing;
+	atomic_t hw_gone;
+	atomic_t irq_storm_count;
 	atomic_t dma_dead;
 	atomic_t dma_quarantined;
 	bool dma_reset_verified;
@@ -406,6 +408,19 @@ extern const struct rhashtable_params aries_proc_rht_params;
 void aries_dev_get(struct aries_open_dev *adev);
 void aries_dev_put(struct aries_open_dev *adev);
 
+/*
+ * Lockless, hard-IRQ-safe online check for data/control hot paths.
+ * Zero PCIe config reads; sticky hw_gone latches surprise removal once
+ * confirmed by aries_open_confirm_online().
+ */
+static inline bool aries_open_dev_online_fast(struct aries_open_dev *adev)
+{
+	return adev && adev->pdev &&
+	       !atomic_read(&adev->removing) &&
+	       !atomic_read(&adev->hw_gone) &&
+	       !pci_channel_offline(adev->pdev);
+}
+
 /* Inline sequence <-> (cluster, hw_core) helpers */
 static inline int aries_seq_cluster(int seq)
 {
@@ -437,11 +452,16 @@ u32 aries_core_read_status(struct aries_open_dev *adev, int cluster, int hw_core
 u32 aries_core_read_control(struct aries_open_dev *adev, int cluster, int hw_core);
 void aries_core_write_control(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
 void aries_core_write_cmd_in(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
+u32 aries_core_read_control_launch(struct aries_open_dev *adev, int cluster, int hw_core);
+void aries_core_write_control_launch(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
+void aries_core_write_cmd_in_launch(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
 void aries_core_write_dbg_cfg(struct aries_open_dev *adev, int cluster, int hw_core, u32 val);
 u32 aries_core_read_dbg_dep(struct aries_open_dev *adev, int idx, int cluster, int hw_core);
 u32 aries_cluster_read_irq(struct aries_open_dev *adev, int cluster);
 void aries_cluster_write_irq(struct aries_open_dev *adev, int cluster, u32 val);
 
+bool aries_open_confirm_online(struct aries_open_dev *adev);
+void aries_pci_rearm_imask(struct aries_open_dev *adev);
 void aries_hw_set_active(struct aries_open_dev *adev, bool enable);
 int aries_pci_hw_init(struct aries_open_dev *adev);
 void aries_pci_hw_cleanup(struct aries_open_dev *adev);

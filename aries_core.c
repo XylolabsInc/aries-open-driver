@@ -7,6 +7,7 @@
  * Copyright (c) 2019- Mobilint Inc., GPL kernel module.
  */
 
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/jiffies.h>
@@ -162,7 +163,7 @@ int aries_core_irq_notify(struct aries_open_dev *adev)
 	s64 now;
 	int i;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
+	if (!aries_open_dev_online_fast(adev))
 		return -ENODEV;
 
 	spin_lock_irqsave(&adev->done_lock, flags);
@@ -352,11 +353,11 @@ long aries_core_lock(struct aries_open_dev *adev,
 
 		if (wait_event_interruptible(adev->cores.waitq,
 					     atomic64_read(&adev->cores.avail_seq) != seq ||
-					     atomic_read(&adev->removing))) {
+					     !aries_open_dev_online_fast(adev))) {
 			ret = -ERESTARTSYS;
 			goto err_dequeue;
 		}
-		if (atomic_read(&adev->removing)) {
+		if (!aries_open_dev_online_fast(adev)) {
 			ret = -ENODEV;
 			goto err_dequeue;
 		}
@@ -628,14 +629,30 @@ static inline int flush_active_clusters(struct aries_open_dev *adev,
 {
 	int cl;
 
-	if (atomic_read(&adev->removing))
-		return -ENODEV;
 	for (cl = 0; cl < ARIES_NUM_CLUSTERS; cl++) {
 		if (last_hc[cl] >= 0 &&
-		    aries_core_read_control(adev, cl, last_hc[cl]) == 0xFFFFFFFFU)
+		    aries_core_read_control_launch(adev, cl, last_hc[cl]) == 0xFFFFFFFFU)
 			return -ENODEV;
 	}
 	return 0;
+}
+
+static void clear_begin_ts_locked(struct aries_open_dev *adev, int seq)
+{
+	int head, j;
+
+	if (!adev->ts_ring)
+		return;
+	head = adev->ts_head[seq];
+	adev->ts_ring[seq * TOTAL_TIME_QUEUE_ENTRIES + head].begin_time_us = 0;
+	if (seq % ARIES_NUM_CORES == 0) {
+		for (j = 1; j < ARIES_NUM_CORES; j++) {
+			int loc = seq + j;
+
+			adev->ts_ring[loc * TOTAL_TIME_QUEUE_ENTRIES +
+				      adev->ts_head[loc]].begin_time_us = 0;
+		}
+	}
 }
 
 static long submit_cores_internal(struct aries_open_dev *adev,
@@ -648,10 +665,11 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 	u32 sel_mask = 0, pending_mask = 0;
 	u32 cur_toggle;
 	unsigned long flags;
+	bool hw_started = false;
 	s64 now;
 	int i;
 
-	if (!aries_open_pci_online_fast(adev->pdev))
+	if (!aries_open_dev_online_fast(adev))
 		return -ENODEV;
 
 	mutex_lock(&adev->cores.lock);
@@ -687,6 +705,7 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 		spin_unlock_irqrestore(&adev->done_lock, flags);
 		mutex_unlock(&adev->ts_lock);
 		mutex_unlock(&adev->cores.lock);
+		aries_open_confirm_online(adev);
 		return -ENODEV;
 	}
 	adev->npu_done_prev = (adev->npu_done_prev & ~sel_mask) | (cur_toggle & sel_mask);
@@ -724,26 +743,30 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 	 * Vectorized multi-pass launch across all selected cores: one BAR2
 	 * readback per active cluster + single udelay(1) per phase removes
 	 * O(N) inter-core launch skew while preserving posted-write ordering.
+	 * Uses *_launch helpers so a mid-launch removing flip never leaves a
+	 * core stuck in half-pulse 0x08/0x01; aborts only on genuine 0xFFFFFFFF
+	 * or offline channel.
 	 */
 	if (use_cq) {
 		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 			if (sel_mask & BIT(i))
-				aries_core_write_control(adev, aries_seq_cluster(i),
-							 aries_seq_hw_core(i), 0x80);
+				aries_core_write_control_launch(adev, aries_seq_cluster(i),
+								aries_seq_hw_core(i), 0x80);
 		}
 		if (flush_active_clusters(adev, last_hc) < 0)
 			goto err_launch_enodev;
 		udelay(1);
 
+		hw_started = true;
 		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 			if (sel_mask & BIT(i)) {
 				int cl = aries_seq_cluster(i);
 				int hc = aries_seq_hw_core(i);
 
-				aries_core_write_cmd_in(adev, cl, hc, 0x88);
-				aries_core_write_cmd_in(adev, cl, hc, 0xC1);
-				aries_core_write_cmd_in(adev, cl, hc, cq_val);
-				aries_core_write_cmd_in(adev, cl, hc, 0x00);
+				aries_core_write_cmd_in_launch(adev, cl, hc, 0x88);
+				aries_core_write_cmd_in_launch(adev, cl, hc, 0xC1);
+				aries_core_write_cmd_in_launch(adev, cl, hc, cq_val);
+				aries_core_write_cmd_in_launch(adev, cl, hc, 0x00);
 			}
 		}
 		if (flush_active_clusters(adev, last_hc) < 0)
@@ -751,8 +774,18 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 	} else {
 		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 			if (sel_mask & BIT(i))
-				aries_core_write_control(adev, aries_seq_cluster(i),
-							 aries_seq_hw_core(i), 0x08);
+				aries_core_write_control_launch(adev, aries_seq_cluster(i),
+								aries_seq_hw_core(i), 0x08);
+		}
+		if (flush_active_clusters(adev, last_hc) < 0)
+			goto err_launch_enodev;
+		udelay(1);
+
+		hw_started = true;
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				aries_core_write_control_launch(adev, aries_seq_cluster(i),
+								aries_seq_hw_core(i), 0x01);
 		}
 		if (flush_active_clusters(adev, last_hc) < 0)
 			goto err_launch_enodev;
@@ -760,17 +793,8 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 
 		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 			if (sel_mask & BIT(i))
-				aries_core_write_control(adev, aries_seq_cluster(i),
-							 aries_seq_hw_core(i), 0x01);
-		}
-		if (flush_active_clusters(adev, last_hc) < 0)
-			goto err_launch_enodev;
-		udelay(1);
-
-		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
-			if (sel_mask & BIT(i))
-				aries_core_write_control(adev, aries_seq_cluster(i),
-							 aries_seq_hw_core(i), 0x00);
+				aries_core_write_control_launch(adev, aries_seq_cluster(i),
+								aries_seq_hw_core(i), 0x00);
 		}
 		if (flush_active_clusters(adev, last_hc) < 0)
 			goto err_launch_enodev;
@@ -782,15 +806,47 @@ static long submit_cores_internal(struct aries_open_dev *adev,
 	return 0;
 
 err_launch_enodev:
+	/*
+	 * M3: Confirm whether the card is genuinely gone (when not already
+	 * removing). If any start (0x01) or CMD_IN write may have landed and
+	 * the card is not confirmed gone (hw_gone == 0), leave slots in
+	 * ARIES_CORE_RUNNING so aries_core_unlock() runs stop_and_quiesce_cores().
+	 */
+	if (!atomic_read(&adev->removing))
+		aries_open_confirm_online(adev);
+
+	if (hw_started && !atomic_read(&adev->hw_gone)) {
+		mutex_unlock(&adev->cores.lock);
+		return -ENODEV;
+	}
+
+	if (!hw_started && !use_cq && !atomic_read(&adev->hw_gone) &&
+	    !pci_channel_offline(adev->pdev)) {
+		for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+			if (sel_mask & BIT(i))
+				aries_core_write_control_launch(adev, aries_seq_cluster(i),
+								aries_seq_hw_core(i), 0x00);
+		}
+	}
+
+	mutex_lock(&adev->ts_lock);
 	spin_lock_irqsave(&adev->done_lock, flags);
 	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 		if (sel_mask & BIT(i)) {
 			adev->end_ts_pending_mask &= ~BIT(i);
+			if (adev->cores.slots[i].nr_infers > 0)
+				adev->cores.slots[i].nr_infers--;
 			smp_store_release(&adev->cores.slots[i].state, ARIES_CORE_IDLE);
 		}
 	}
 	spin_unlock_irqrestore(&adev->done_lock, flags);
+	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
+		if (sel_mask & BIT(i))
+			clear_begin_ts_locked(adev, i);
+	}
+	mutex_unlock(&adev->ts_lock);
 	mutex_unlock(&adev->cores.lock);
+
 	for (i = 0; i < ARIES_NUM_ALL_CORES; i++) {
 		if (sel_mask & BIT(i))
 			wake_up_interruptible(&adev->cores.slots[i].waitq);
@@ -885,18 +941,20 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 
 		if (adev->signal_mode == ARIES_SIG_POLL) {
 			while (!aries_core_is_done(adev, i)) {
-				if (atomic_read(&adev->removing) ||
-				    !aries_open_pci_online_fast(adev->pdev))
+				if (!aries_open_dev_online_fast(adev))
 					return -ENODEV;
 				if (aries_core_irq_notify(adev) == -ENODEV &&
-				    !aries_open_pci_online(adev->pdev))
+				    !aries_open_confirm_online(adev))
 					return -ENODEV;
 				if (aries_core_is_done(adev, i))
 					break;
 				if (signal_pending(current))
 					return -ERESTARTSYS;
 				if (ktime_after(ktime_get(), deadline)) {
-					log_wait_timeout_diag(adev, i);
+					if (!aries_open_confirm_online(adev))
+						return -ENODEV;
+					if (req->timeout_ms != 0)
+						log_wait_timeout_diag(adev, i);
 					return -ETIMEDOUT;
 				}
 				usleep_range(50, 150);
@@ -906,8 +964,7 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 
 		if (poll_us > 0 && !aries_core_is_done(adev, i)) {
 			while (!aries_core_is_done(adev, i)) {
-				if (atomic_read(&adev->removing) ||
-				    !aries_open_pci_online_fast(adev->pdev))
+				if (!aries_open_dev_online_fast(adev))
 					return -ENODEV;
 				if (signal_pending(current))
 					return -ERESTARTSYS;
@@ -932,24 +989,39 @@ long aries_core_wait_done(struct aries_open_dev *adev,
 				rem = wait_event_interruptible_timeout(
 					adev->cores.slots[i].waitq,
 					aries_core_is_done(adev, i) ||
-					atomic_read(&adev->removing) ||
-					!aries_open_pci_online_fast(adev->pdev),
+					!aries_open_dev_online_fast(adev),
 					wait_jiffies);
 				if (rem < 0)
 					return rem;
-				if (atomic_read(&adev->removing) ||
-				    !aries_open_pci_online_fast(adev->pdev))
+				if (!aries_open_dev_online_fast(adev))
 					return -ENODEV;
 			}
 			if (!aries_core_is_done(adev, i)) {
 				int notify_rc;
 
+				/* M4: Confirm presence before issuing diagnostic MMIO reads */
+				if (!aries_open_confirm_online(adev))
+					return -ENODEV;
+
+				/* m5: timeout_ms == 0 is a non-blocking probe; avoid dmesg spam */
+				if (req->timeout_ms == 0) {
+					notify_rc = aries_core_irq_notify(adev);
+					if (notify_rc == -ENODEV &&
+					    !aries_open_confirm_online(adev))
+						return -ENODEV;
+					if (!aries_core_is_done(adev, i))
+						return -ETIMEDOUT;
+					continue;
+				}
+
 				log_wait_timeout_diag(adev, i);
 				notify_rc = aries_core_irq_notify(adev);
-				if (notify_rc == -ENODEV && !aries_open_pci_online(adev->pdev))
+				if (notify_rc == -ENODEV && !aries_open_confirm_online(adev))
 					return -ENODEV;
 				if (!aries_core_is_done(adev, i))
 					return -ETIMEDOUT;
+				/* M1 defense-in-depth: ensure host IRQs stay armed on a live card */
+				aries_pci_rearm_imask(adev);
 				dev_warn_ratelimited(&adev->pdev->dev,
 						     "wait_done seq=%d recovered via toggle poll (missed IRQ)\n",
 						     i);
@@ -976,6 +1048,9 @@ long aries_core_submit_batch(struct aries_open_dev *adev,
 		struct aries_core_selection sel = { { 0 } };
 		int c;
 		bool any = false;
+
+		if (op->core_mask & ~((u32)GENMASK(ARIES_NUM_ALL_CORES - 1, 0)))
+			return -EINVAL;
 
 		for (c = 0; c < ARIES_NUM_ALL_CORES; c++) {
 			if (op->core_mask & BIT(c)) {
