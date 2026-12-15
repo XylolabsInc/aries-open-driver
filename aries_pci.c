@@ -917,10 +917,10 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 		dev_warn(&pdev->dev,
 			 "DMA engine did not quiesce on probe (%d); attempting PCI function reset\n",
 			 ret);
-		ret = pci_reset_function(pdev);
+		ret = pci_reset_function_locked(pdev);
 		if (ret < 0) {
 			dev_err(&pdev->dev,
-				"pci_reset_function failed (%d); refusing to enable bus mastering\n",
+				"pci_reset_function_locked failed (%d); refusing to enable bus mastering\n",
 				ret);
 			ret = -EIO;
 			goto err_bars;
@@ -1061,11 +1061,11 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 	 */
 	if (atomic_read(&adev->dma_quarantined) && aries_open_pci_online(pdev) &&
 	    !pci_dev_is_disconnected(pdev)) {
-		if (pci_reset_function(pdev) == 0)
+		if (pci_reset_function_locked(pdev) == 0)
 			adev->dma_reset_verified = true;
 		else
 			dev_err(&pdev->dev,
-				"post-quarantine pci_reset_function failed; quarantined mappings will be leaked\n");
+				"post-quarantine pci_reset_function_locked failed; quarantined mappings will be leaked\n");
 	}
 
 	unmap_and_release_bars(adev);
