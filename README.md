@@ -19,16 +19,16 @@
   <img alt="License: GPL-2.0-only" src="https://img.shields.io/badge/license-GPL--2.0--only-555555">
 </p>
 
-Linux PCIe kernel module (`aries_open.ko`) for Mobilint ARIES / MLA100 accelerators (`0x209F:0x0000` and `0x1556:0x1111`), built for Linux 5.15 through 7.0. Pairs with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+Linux PCIe kernel module (`aries_open.ko`) for Mobilint ARIES / MLA100 accelerators (`0x209F:0x0000`), built for Linux 5.15 through 7.0. Derived from Mobilint's public `aries-driver 1.15` Linux kernel module package (`GPL-2.0-only`) plus Xylolabs' hardening, `FAST_ABI v1`, IOMMU/DMA safety, and kernel compatibility changes. Pairs with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
 
 ## Capabilities
 
-- Compatible `/dev/aries<N>` ioctl ABI (`ARIES_IOC_*`) across 2 clusters x 5 cores (2 global cores and 8 local cores), NPU DDR allocation, PLDA scatter-gather DMA, and PMIC telemetry.
+- Compatible `/dev/aries<N>` ioctl ABI (`ARIES_IOC_*`) across 2 clusters x 5 cores (2 global cores and 8 local cores), on-card NPU DDR allocation, PLDA scatter-gather DMA, and PMIC telemetry.
 - `FAST_ABI v1` extensions: polled DMA fast path for transfers up to 64 KiB (`poll_dma_threshold` and `ARIES_OPEN_IOC_DMA_POLL`), batched command-queue submission (`ARIES_OPEN_IOC_SUBMIT_BATCH`), and capability discovery (`ARIES_OPEN_IOC_FAST_INFO`).
-- Up to 32 MSI/MSI-X vectors with fallback to single-vector MSI or legacy INTx.
-- Linux `hwmon` sensors (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`) alongside sysfs chip and core attributes.
-- Per-file-descriptor NPU DDR and pinned DMA tracking so process exits and crashes release device memory cleanly.
-- Surprise-removal and Thunderbolt hotplug guards (`pci_channel_offline` / `pci_device_is_present`) with PCIe error handlers.
+- Up to 32 MSI/MSI-X vectors with automatic fallback to single-vector MSI or legacy INTx.
+- Linux `hwmon` sensors (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`) alongside sysfs chip and per-core attributes.
+- Per-file-descriptor NPU DDR and pinned DMA tracking with DMA quarantine and post-quarantine PCI function reset (`pci_reset_function_locked`).
+- Surprise-removal and hotplug guards (`pci_channel_offline`, `pci_device_is_present`), BAR `mmap` revocation, and PCIe error handlers.
 
 ## Build
 
@@ -61,6 +61,14 @@ On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/
 | --- | ---: | --- |
 | `poll_dma_threshold` | `65536` | Max DMA transfer in bytes using the polled fast path (`0` forces IRQ mode) |
 | `msi_vectors` | `32` | Requested MSI/MSI-X vectors (`1..32`, falls back to `1`) |
+| `max_dma_bytes` | `268435456` | Max single DMA allocation or transfer in bytes (default 256 MiB, hard cap 1 GiB) |
+
+## Documentation
+
+- [docs/README.md](docs/README.md): driver engineering documentation index and cross-links across the ARIES open stack.
+- [docs/memory-map-and-dma.md](docs/memory-map-and-dma.md): BAR0/BAR2/BAR4 memory map, 4 x 4 GiB DDR banks, PLDA SG-DMA, pin limits, IOMMU `DMA` mode, and quarantine/reset.
+- [docs/device-interface.md](docs/device-interface.md): `/dev/aries<N>` standard and `FAST_ABI v1` ioctls, sysfs layout, `hwmon`/PMIC decoders, and udev permissions.
+- [docs/troubleshooting.md](docs/troubleshooting.md): core hang diagnostics (`core_st`), PCI secondary-bus reset recovery, and common driver errors.
 
 ## License
 
@@ -68,7 +76,7 @@ On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
 
-Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver), Copyright (c) 2019- Mobilint Inc., GPL kernel module.
+Derived from Mobilint `aries-driver 1.15` (public package `mobilint-aries-driver`, GPL-2.0-only), Copyright (c) 2019- Mobilint Inc., plus Xylolabs hardening, `FAST_ABI v1`, IOMMU/DMA safety, and Linux 5.15 to 7.0 compatibility changes.
 
 ## Trademarks
 
