@@ -849,6 +849,32 @@ static int validate_bar(struct pci_dev *pdev, int bar, resource_size_t min_len)
 	return 0;
 }
 
+/*
+ * Probe and remove already hold the PCI device mutex. Older kernels can
+ * take the config lock first, so fail closed on contention instead of waiting.
+ */
+static int reset_dma_locked(struct aries_open_dev *adev)
+{
+	struct pci_dev *pdev = adev->pdev;
+	int ret;
+
+	if (!aries_open_pci_online(pdev))
+		return -ENODEV;
+	if (!pci_cfg_access_trylock(pdev))
+		return -EBUSY;
+	pci_clear_master(pdev);
+	ret = pci_reset_function_locked(pdev);
+	pci_cfg_access_unlock(pdev);
+	if (ret)
+		return ret;
+
+	/* The normal register helpers suppress writes during removal. */
+	if (!aries_open_pci_online(pdev))
+		return -ENODEV;
+	iowrite32(0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
+	return aries_dma_stop_all(adev);
+}
+
 int aries_pci_hw_init(struct aries_open_dev *adev)
 {
 	struct pci_dev *pdev = adev->pdev;
@@ -871,6 +897,7 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 		return ret;
 	}
 	adev->pci_enabled = true;
+	pci_clear_master(pdev);
 
 	ret = pci_request_region(pdev, ARIES_BAR_DMA, ARIES_OPEN_DRIVER_NAME);
 	if (ret < 0)
@@ -917,25 +944,16 @@ int aries_pci_hw_init(struct aries_open_dev *adev)
 		dev_warn(&pdev->dev,
 			 "DMA engine did not quiesce on probe (%d); attempting PCI function reset\n",
 			 ret);
-		ret = pci_reset_function_locked(pdev);
-		if (ret < 0) {
+		ret = reset_dma_locked(adev);
+		if (ret) {
 			dev_err(&pdev->dev,
-				"pci_reset_function_locked failed (%d); refusing to enable bus mastering\n",
+				"DMA reset or idle check failed (%d); refusing to enable bus mastering\n",
 				ret);
 			ret = -EIO;
 			goto err_bars;
 		}
 		atomic_set(&adev->dma_dead, 0);
 		atomic_set(&adev->dma_quarantined, 0);
-		aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
-		ret = aries_dma_stop_all(adev);
-		if (ret < 0) {
-			dev_err(&pdev->dev,
-				"DMA engine still active after reset (%d); refusing probe\n",
-				ret);
-			ret = -EIO;
-			goto err_bars;
-		}
 	}
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
 
@@ -1059,13 +1077,17 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 	 * If any DMA mapping was quarantined because a channel refused to quiesce,
 	 * only allow graveyard release after a confirmed PCI function reset.
 	 */
-	if (atomic_read(&adev->dma_quarantined) && aries_open_pci_online(pdev) &&
-	    !pci_dev_is_disconnected(pdev)) {
-		if (pci_reset_function_locked(pdev) == 0)
+	if (atomic_read(&adev->dma_quarantined)) {
+		int ret = reset_dma_locked(adev);
+
+		if (!ret) {
 			adev->dma_reset_verified = true;
-		else
+			dev_info(&pdev->dev, "post-quarantine PCI reset verified, DMA idle\n");
+		} else {
 			dev_err(&pdev->dev,
-				"post-quarantine pci_reset_function_locked failed; quarantined mappings will be leaked\n");
+				"post-quarantine reset or idle check failed (%d); retaining DMA mappings\n",
+				ret);
+		}
 	}
 
 	unmap_and_release_bars(adev);

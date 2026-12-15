@@ -197,8 +197,10 @@ int aries_dma_stop_all(struct aries_open_dev *adev)
 	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++) {
 		int r = dma_chan_stop(adev, (enum aries_dma_chan)c, true);
 
-		if (r < 0 && !(r == -ENODEV && pci_dev_is_disconnected(adev->pdev))) {
-			dma_mark_dead(adev, (enum aries_dma_chan)c, 0);
+		if (r < 0) {
+			/* A disconnected function cannot pass a probe or reset check. */
+			if (!aries_pci_disconnected(adev->pdev))
+				dma_mark_dead(adev, (enum aries_dma_chan)c, 0);
 			ret = r;
 		}
 	}
@@ -723,7 +725,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 
 out_stop:
 	stop_rc = dma_chan_stop(adev, chan, !completed);
-	if (stop_rc < 0 && !(stop_rc == -ENODEV && pci_dev_is_disconnected(adev->pdev))) {
+	if (stop_rc < 0 && !(stop_rc == -ENODEV && aries_pci_disconnected(adev->pdev))) {
 		u32 cur_st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 
 		dma_mark_dead(adev, chan, cur_st);
