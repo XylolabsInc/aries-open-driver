@@ -1066,6 +1066,8 @@ int aries_pci_mmap_bar(struct aries_open_dev *adev, struct vm_area_struct *vma)
 	unsigned long end_addr;
 	unsigned long bar_off;
 	resource_size_t bar_len;
+	int bar_idx;
+	bool use_wc;
 	unsigned long pfn;
 
 	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
@@ -1076,20 +1078,25 @@ int aries_pci_mmap_bar(struct aries_open_dev *adev, struct vm_area_struct *vma)
 		return -EINVAL;
 	end_addr = addr + size;
 
-	/* Restrict userspace mmap strictly to the BAR4 internal IMEM window (no L2SRAM) */
-	if (addr < ARIES_INTERNAL_START || end_addr > ARIES_INTERNAL_END)
+	if (addr >= ARIES_NPU_REG_START && end_addr <= ARIES_NPU_REG_END) {
+		bar_idx = ARIES_BAR_REG;
+		bar_off = ARIES_NPU_REG_BAR_OFF + (addr - ARIES_NPU_REG_START);
+		use_wc = false;
+	} else if (addr >= ARIES_INTERNAL_START && end_addr <= ARIES_INTERNAL_END) {
+		bar_idx = ARIES_BAR_INTERNAL;
+		bar_off = ARIES_INTERNAL_BAR_OFF + (addr - ARIES_INTERNAL_START);
+		use_wc = true;
+	} else {
 		return -EINVAL;
-	if ((addr < ARIES_L2SRAM0_END && end_addr > ARIES_L2SRAM0_START) ||
-	    (addr < ARIES_L2SRAM1_END && end_addr > ARIES_L2SRAM1_START))
-		return -EINVAL;
+	}
 
-	bar_off = ARIES_INTERNAL_BAR_OFF + (addr - ARIES_INTERNAL_START);
-	bar_len = pci_resource_len(adev->pdev, ARIES_BAR_INTERNAL);
+	bar_len = pci_resource_len(adev->pdev, bar_idx);
 	if (bar_off + size < bar_off || (resource_size_t)(bar_off + size) > bar_len)
 		return -EINVAL;
 
-	pfn = (pci_resource_start(adev->pdev, ARIES_BAR_INTERNAL) + bar_off) >> PAGE_SHIFT;
-	vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	pfn = (pci_resource_start(adev->pdev, bar_idx) + bar_off) >> PAGE_SHIFT;
+	vma->vm_page_prot = use_wc ? pgprot_writecombine(vma->vm_page_prot) :
+				     pgprot_noncached(vma->vm_page_prot);
 
 	return io_remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
 }
