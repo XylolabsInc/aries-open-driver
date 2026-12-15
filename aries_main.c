@@ -208,22 +208,24 @@ static pci_ers_result_t aries_err_detected(struct pci_dev *pdev, pci_channel_sta
 
 	dev_warn(&pdev->dev, "PCIe channel error detected (state=%d)\n", state);
 
-	/* Disable bus mastering BEFORE waking DMA waiters so no in-flight DMA hits unpinned pages */
-	if (adev && adev->pci_enabled)
-		pci_clear_master(pdev);
-
-	if (adev) {
-		atomic_set(&adev->removing, 1);
-		aries_core_wake_all(adev);
-		aries_dma_wake_all(adev);
-	}
-	if (state == pci_channel_io_perm_failure)
+	if (!adev)
 		return PCI_ERS_RESULT_DISCONNECT;
 
-	if (adev && adev->pci_enabled) {
+	if (adev->pci_enabled)
+		pci_clear_master(pdev);
+	atomic_set(&adev->removing, 1);
+	aries_core_wake_all(adev);
+	aries_dma_wake_all(adev);
+
+	/* Finish stop/quarantine decisions before the PCI core can reset us. */
+	down_write(&adev->io_sem);
+	if (state != pci_channel_io_perm_failure && adev->pci_enabled) {
 		pci_disable_device(pdev);
 		adev->pci_enabled = false;
 	}
+	up_write(&adev->io_sem);
+	if (state == pci_channel_io_perm_failure)
+		return PCI_ERS_RESULT_DISCONNECT;
 	return PCI_ERS_RESULT_NEED_RESET;
 }
 
@@ -231,12 +233,18 @@ static pci_ers_result_t aries_slot_reset(struct pci_dev *pdev)
 {
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
 
+	/* A slot reset callback alone is not proof of a function reset. */
+	if (!adev || atomic_read(&adev->dma_quarantined)) {
+		dev_err(&pdev->dev, "refusing PCIe recovery with unverified DMA state\n");
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
 	if (pci_enable_device(pdev))
 		return PCI_ERS_RESULT_DISCONNECT;
-	if (adev)
-		adev->pci_enabled = true;
+	adev->pci_enabled = true;
 	pci_restore_state(pdev);
-	pci_set_master(pdev);
+	pci_clear_master(pdev);
+	if (pci_save_state(pdev))
+		return PCI_ERS_RESULT_DISCONNECT;
 	return PCI_ERS_RESULT_RECOVERED;
 }
 
@@ -244,13 +252,22 @@ static void aries_err_resume(struct pci_dev *pdev)
 {
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
 
-	if (adev) {
-		atomic_set(&adev->removing, 0);
-		atomic_set(&adev->dma_dead, 0);
-		aries_pci_hw_resume(adev);
-		aries_core_wake_all(adev);
-		aries_dma_wake_all(adev);
+	if (!adev || !adev->pci_enabled)
+		return;
+
+	/* Older PCI cores only mark the channel online just before resume. */
+	down_write(&adev->io_sem);
+	if (atomic_read(&adev->dma_dead) || aries_dma_stop_all(adev)) {
+		dev_err(&pdev->dev, "DMA unavailable after PCIe recovery, keeping I/O disabled\n");
+		goto out;
 	}
+	pci_set_master(pdev);
+	atomic_set(&adev->removing, 0);
+	aries_pci_hw_resume(adev);
+	aries_core_wake_all(adev);
+	aries_dma_wake_all(adev);
+out:
+	up_write(&adev->io_sem);
 }
 
 static const struct pci_error_handlers aries_open_err_handlers = {
