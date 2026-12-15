@@ -70,7 +70,7 @@ static void aries_device_release(struct device *dev)
 		dev_err(&pdev->dev,
 			"skipping DMA graveyard drain without verified PCI function reset; intentionally leaking quarantined mappings\n");
 	}
-	aries_pci_revoke_mmaps(adev);
+	aries_pci_revoke_mmaps(adev, false);
 	aries_cdev_destroy_state(adev);
 	aries_mm_destroy(adev);
 	aries_core_destroy(adev);
@@ -176,7 +176,7 @@ static void aries_open_remove(struct pci_dev *pdev)
 	aries_dma_wake_all(adev);
 
 	down_write(&adev->io_sem);
-	aries_pci_revoke_mmaps(adev);
+	aries_pci_revoke_mmaps(adev, false);
 
 	/* Serialize with any concurrent vm_ops->close before unmapping BARs */
 	mutex_lock(&adev->dev_lock);
@@ -203,7 +203,8 @@ static void aries_open_shutdown(struct pci_dev *pdev)
 	aries_dma_wake_all(adev);
 
 	down_write(&adev->io_sem);
-	if (adev->bar_dma && aries_open_pci_online(pdev)) {
+	aries_pci_revoke_mmaps(adev, false);
+	if (adev->pci_enabled && adev->bar_dma && aries_open_pci_online(pdev)) {
 		iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
 		aries_dma_stop_all(adev);
 	}
@@ -228,6 +229,7 @@ static pci_ers_result_t aries_err_detected(struct pci_dev *pdev, pci_channel_sta
 
 	/* Finish stop/quarantine decisions before the PCI core can reset us. */
 	down_write(&adev->io_sem);
+	aries_pci_revoke_mmaps(adev, true);
 	if (state != pci_channel_io_perm_failure && adev->pci_enabled) {
 		pci_disable_device(pdev);
 		adev->pci_enabled = false;
@@ -271,8 +273,15 @@ static void aries_err_resume(struct pci_dev *pdev)
 		goto out;
 	}
 	pci_set_master(pdev);
+	/* Refaults must wait for the post-reset clock and IRQ state. */
+	mutex_lock(&adev->mmap_list_lock);
 	atomic_set(&adev->removing, 0);
+	mutex_lock(&adev->dev_lock);
+	aries_hw_set_active(adev, atomic_read(&adev->active_fds) != 0 ||
+				  atomic_read(&adev->active_mmaps) != 0);
+	mutex_unlock(&adev->dev_lock);
 	aries_pci_hw_resume(adev);
+	mutex_unlock(&adev->mmap_list_lock);
 	aries_core_wake_all(adev);
 	aries_dma_wake_all(adev);
 out:

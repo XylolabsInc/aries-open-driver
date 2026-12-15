@@ -441,7 +441,7 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev);
 void aries_pci_hw_suspend(struct aries_open_dev *adev);
 void aries_pci_hw_resume(struct aries_open_dev *adev);
 int aries_pci_mmap_bar(struct aries_open_dev *adev, struct file *filp, struct vm_area_struct *vma);
-void aries_pci_revoke_mmaps(struct aries_open_dev *adev);
+void aries_pci_revoke_mmaps(struct aries_open_dev *adev, bool keep_inodes);
 ssize_t aries_pci_bar_rw(struct aries_open_dev *adev, char __user *buf, size_t count,
 			 loff_t off, bool write);
 
