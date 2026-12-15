@@ -67,3 +67,7 @@ On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/
 `GPL-2.0-only`. See [LICENSE](LICENSE) and [ORIGINS.md](ORIGINS.md).
 
 Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
+
+## Trademarks
+
+Independent community project; not affiliated with, endorsed by, or sponsored by Mobilint, Inc. Mobilint and ARIES are trademarks or registered trademarks of Mobilint, Inc.
