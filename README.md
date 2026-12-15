@@ -44,13 +44,20 @@ make KDIR=/lib/modules/<kernel-release>/build
 
 ## DKMS and udev install
 
+The device node grants DMA and register access. Create the dedicated
+`aries` group before loading the rule and grant membership only to trusted
+accelerator clients. Existing `render` users need explicit membership and
+a new login or service restart.
+
 ```sh
+getent group aries >/dev/null || sudo groupadd --system aries
 sudo cp -r . /usr/src/aries-open-driver-1.15.0
 sudo dkms add -m aries-open-driver -v 1.15.0
 sudo dkms build -m aries-open-driver -v 1.15.0
 sudo dkms install -m aries-open-driver -v 1.15.0
 sudo cp 60-aries-open.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=aries --action=change
 ```
 
 On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/framework.conf` before running `dkms build`.
