@@ -1,15 +1,34 @@
-# aries-open-driver
+<!-- SPDX-License-Identifier: GPL-2.0-only
+     Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.) -->
 
-Clean-room Linux PCIe kernel driver (`aries_open.ko`, GPL-2.0-only) for Mobilint ARIES / MLA100 accelerators (`0x209F:0x0000` and `0x1556:0x1111`), targeting Linux 5.15 through Linux 7.0.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/xylolabs-lockup-dark.svg">
+    <img src="assets/xylolabs-lockup.svg" alt="Xylolabs" width="360">
+  </picture>
+</p>
 
-## Features
+<h1 align="center">aries-open-driver</h1>
 
-- Full standard `/dev/aries<N>` ioctl ABI compatibility (`ARIES_IOC_*`) across 2 clusters x 5 cores (2 global cores + 8 local cores), NPU DDR allocation, PLDA scatter-gather DMA, and PMIC telemetry.
-- `FAST_ABI v1` extensions: polled DMA fast path for transfers up to 64 KiB (`poll_dma_threshold` module parameter and `ARIES_OPEN_IOC_DMA_POLL`), batched command-queue submission (`ARIES_OPEN_IOC_SUBMIT_BATCH`), and capability discovery (`ARIES_OPEN_IOC_FAST_INFO`).
-- Up to 32 MSI/MSI-X vectors with automatic fallback to single-vector MSI or legacy INTx.
-- Standard Linux `hwmon` sensor interface (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`) alongside sysfs chip and core attributes.
-- Per-file-descriptor NPU DDR and pinned DMA tracking with automatic teardown on process exit or crash.
-- Surprise-removal and Thunderbolt hotplug safety via `pci_channel_offline` / `pci_device_is_present` guards and PCIe error handlers.
+<p align="center"><b>Open-source Linux PCIe kernel driver for Mobilint ARIES (MLA100) NPUs</b></p>
+
+<p align="center">
+  <img alt="Mobilint ARIES MLA100" src="https://img.shields.io/badge/Mobilint-ARIES%20MLA100-0B4F9C">
+  <img alt="Linux 5.15 to 7.0" src="https://img.shields.io/badge/Linux-5.15--7.0-FCC624?logo=linux&amp;logoColor=black">
+  <img alt="FAST_ABI v1" src="https://img.shields.io/badge/FAST__ABI-v1-41B9B9">
+  <img alt="License: GPL-2.0-only" src="https://img.shields.io/badge/license-GPL--2.0--only-555555">
+</p>
+
+Linux PCIe kernel module (`aries_open.ko`) for Mobilint ARIES / MLA100 accelerators (`0x209F:0x0000` and `0x1556:0x1111`), built for Linux 5.15 through 7.0. Pairs with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+
+## Capabilities
+
+- Compatible `/dev/aries<N>` ioctl ABI (`ARIES_IOC_*`) across 2 clusters x 5 cores (2 global cores and 8 local cores), NPU DDR allocation, PLDA scatter-gather DMA, and PMIC telemetry.
+- `FAST_ABI v1` extensions: polled DMA fast path for transfers up to 64 KiB (`poll_dma_threshold` and `ARIES_OPEN_IOC_DMA_POLL`), batched command-queue submission (`ARIES_OPEN_IOC_SUBMIT_BATCH`), and capability discovery (`ARIES_OPEN_IOC_FAST_INFO`).
+- Up to 32 MSI/MSI-X vectors with fallback to single-vector MSI or legacy INTx.
+- Linux `hwmon` sensors (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`) alongside sysfs chip and core attributes.
+- Per-file-descriptor NPU DDR and pinned DMA tracking so process exits and crashes release device memory cleanly.
+- Surprise-removal and Thunderbolt hotplug guards (`pci_channel_offline` / `pci_device_is_present`) with PCIe error handlers.
 
 ## Build
 
@@ -23,7 +42,7 @@ To build against a specific kernel tree:
 make KDIR=/lib/modules/<kernel-release>/build
 ```
 
-## DKMS & udev Installation
+## DKMS and udev install
 
 ```sh
 sudo cp -r . /usr/src/aries-open-driver-1.15.0
@@ -34,15 +53,17 @@ sudo cp 60-aries-open.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 ```
 
-For Secure Boot hosts, configure `mok_signing_key` and `mok_certificate` in `/etc/dkms/framework.conf` before running `dkms build`.
+On Secure Boot hosts, set `mok_signing_key` and `mok_certificate` in `/etc/dkms/framework.conf` before running `dkms build`.
 
-## Module Parameters
+## Module parameters
 
-| Parameter | Default | Description |
-|---|---:|---|
-| `poll_dma_threshold` | `65536` | Max DMA size in bytes using the polled fast path (`0` forces IRQ mode) |
-| `msi_vectors` | `32` | Requested MSI/MSI-X vectors (`1..32`, falls back to `1` automatically) |
+| Parameter | Default | Meaning |
+| --- | ---: | --- |
+| `poll_dma_threshold` | `65536` | Max DMA transfer in bytes using the polled fast path (`0` forces IRQ mode) |
+| `msi_vectors` | `32` | Requested MSI/MSI-X vectors (`1..32`, falls back to `1`) |
 
 ## License
 
 `GPL-2.0-only`. See [LICENSE](LICENSE) and [ORIGINS.md](ORIGINS.md).
+
+Copyright (c) 2026 Jiyong Youn (Xylolabs Inc.).
