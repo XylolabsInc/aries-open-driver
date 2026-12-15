@@ -49,7 +49,7 @@ static int aries_cdev_open(struct inode *inode, struct file *filp)
 	int ret;
 
 	down_read(&adev->io_sem);
-	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev)) {
+	if (!aries_open_confirm_online(adev)) {
 		up_read(&adev->io_sem);
 		return -ENODEV;
 	}
@@ -196,7 +196,7 @@ static ssize_t aries_cdev_rw(struct file *filp, char __user *buf, size_t count,
 		return -EACCES;
 
 	down_read(&adev->io_sem);
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
+	if (!aries_open_dev_online_fast(adev)) {
 		up_read(&adev->io_sem);
 		return -ENODEV;
 	}
@@ -332,6 +332,8 @@ static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cm
 	case ARIES_IOC_DRIVER_INFO: {
 		struct aries_driver_info snap;
 
+		if (!aries_open_confirm_online(adev))
+			return -ENODEV;
 		mutex_lock(&adev->dev_lock);
 		snap = adev->info;
 		mutex_unlock(&adev->dev_lock);
@@ -415,7 +417,7 @@ static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cm
 	case ARIES_IOC_GET_CLOCK_NOC:
 		return aries_tel_clock_noc(adev);
 	case ARIES_IOC_GET_CRC:
-		if (!aries_open_pci_online(adev->pdev))
+		if (!aries_open_confirm_online(adev))
 			return -ENODEV;
 		return (long)aries_tel_fw_crc(adev);
 	case ARIES_IOC_GET_TOTAL_POWER:
@@ -534,6 +536,8 @@ static long aries_cdev_ioctl_locked(struct aries_open_file *afp, unsigned int cm
 
 	/* FAST_ABI v1 ioctls */
 	case ARIES_OPEN_IOC_FAST_INFO:
+		if (!aries_open_confirm_online(adev))
+			return -ENODEV;
 		return handle_fast_info(adev, arg);
 
 	case ARIES_OPEN_IOC_DMA_POLL: {
@@ -593,7 +597,7 @@ static long aries_cdev_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	long ret;
 
 	down_read(&adev->io_sem);
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
+	if (!aries_open_dev_online_fast(adev)) {
 		up_read(&adev->io_sem);
 		return -ENODEV;
 	}

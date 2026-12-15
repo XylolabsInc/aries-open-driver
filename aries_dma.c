@@ -132,16 +132,22 @@ static int dma_chan_stop(struct aries_open_dev *adev, enum aries_dma_chan chan, 
 	bool was_running;
 	int iter = 0;
 
-	if (!adev->bar_dma || !aries_open_pci_online_fast(adev->pdev))
+	if (!adev->bar_dma || atomic_read(&adev->hw_gone) || !aries_open_pci_online_fast(adev->pdev))
 		return -ENODEV;
-	if (aborting && !aries_open_pci_online(adev->pdev))
+	if (aborting && !aries_open_pci_online(adev->pdev)) {
+		if (!atomic_read(&adev->removing))
+			aries_open_confirm_online(adev);
 		return -ENODEV;
+	}
 
 	orig_ctrl = ioread32(adev->bar_dma +
 			     ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
 			      (size_t)ARIES_DREG_CONTROL) * 4);
-	if (orig_ctrl == 0xFFFFFFFFU)
+	if (orig_ctrl == 0xFFFFFFFFU) {
+		if (!atomic_read(&adev->removing))
+			aries_open_confirm_online(adev);
 		return -ENODEV;
+	}
 
 	was_running = (orig_ctrl & BIT(0)) != 0;
 	if (was_running) {
@@ -159,8 +165,11 @@ static int dma_chan_stop(struct aries_open_dev *adev, enum aries_dma_chan chan, 
 		status = ioread32(adev->bar_dma +
 				  ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
 				   (size_t)ARIES_DREG_STATUS) * 4);
-		if (status == 0xFFFFFFFFU || cur_ctrl == 0xFFFFFFFFU)
+		if (status == 0xFFFFFFFFU || cur_ctrl == 0xFFFFFFFFU) {
+			if (!atomic_read(&adev->removing))
+				aries_open_confirm_online(adev);
 			return -ENODEV;
+		}
 		if (status & ARIES_DMA_STATUS_STOPPED)
 			return 0;
 		if (!(aborting && was_running) && !(cur_ctrl & BIT(0)) &&
@@ -550,7 +559,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 
 	*stop_failed_out = false;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
+	if (!aries_open_dev_online_fast(adev))
 		return -ENODEV;
 	if (atomic_read(&adev->dma_dead))
 		return -EIO;
@@ -560,7 +569,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 	if (ret < 0)
 		return ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
+	if (!aries_open_dev_online_fast(adev)) {
 		ret = -ENODEV;
 		goto out_unlock;
 	}
@@ -588,6 +597,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 
 	ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
 	if (ctrl == 0xFFFFFFFFU) {
+		aries_open_confirm_online(adev);
 		ret = -ENODEV;
 		goto out_unlock;
 	}
@@ -600,6 +610,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 		}
 		ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
 		if (ctrl == 0xFFFFFFFFU) {
+			aries_open_confirm_online(adev);
 			ret = -ENODEV;
 			goto out_unlock;
 		}
@@ -640,7 +651,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 		ktime_t deadline = ktime_add_us(start_kt, budget_us);
 
 		for (;;) {
-			if (atomic_read(&adev->removing)) {
+			if (!aries_open_dev_online_fast(adev)) {
 				ret = -ENODEV;
 				goto out_stop;
 			}
@@ -683,10 +694,14 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 		long rem = wait_event_interruptible_timeout(
 			adev->dma_chans[chan].waitq,
 			READ_ONCE(adev->dma_chans[chan].state) != ARIES_DMA_STATE_READY ||
-			atomic_read(&adev->removing),
+			!aries_open_dev_online_fast(adev),
 			dma_irq_timeout_jiffies(xfer_len));
 
 		if (rem == 0) {
+			if (!aries_open_confirm_online(adev)) {
+				ret = -ENODEV;
+				goto out_stop;
+			}
 			dev_warn_ratelimited(&adev->pdev->dev,
 					     "DMA IRQ timeout ch%d len=%u st=0x%08x ctl=0x%08x prc=%u ist=0x%08x imask=0x%08x\n",
 					     chan, xfer_len,
@@ -695,6 +710,8 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 					     aries_dreg_read(adev, chan, ARIES_DREG_PRC_LENGTH),
 					     aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST),
 					     aries_breg_read(adev, ARIES_BREG_IMASK_HOST));
+			/* M1 defense-in-depth: ensure host IRQs stay armed on a live card */
+			aries_pci_rearm_imask(adev);
 			ret = -ETIMEDOUT;
 			goto out_stop;
 		}
@@ -702,7 +719,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 			ret = rem;
 			goto out_stop;
 		}
-		if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev)) {
+		if (!aries_open_dev_online_fast(adev)) {
 			ret = -ENODEV;
 			goto out_stop;
 		}
@@ -843,7 +860,7 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 	bool use_poll;
 	ssize_t ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
+	if (!aries_open_dev_online_fast(adev))
 		return -ENODEV;
 	if (atomic_read(&adev->dma_dead))
 		return -EIO;
@@ -947,7 +964,7 @@ ssize_t aries_dma_direct_rw(struct aries_open_file *afp, char __user *buf, size_
 	bool stop_failed = false;
 	ssize_t ret;
 
-	if (atomic_read(&adev->removing) || !aries_open_pci_online_fast(adev->pdev))
+	if (!aries_open_dev_online_fast(adev))
 		return -ENODEV;
 	if (atomic_read(&adev->dma_dead))
 		return -EIO;

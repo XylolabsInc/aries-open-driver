@@ -7,8 +7,10 @@
  * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
  */
 
+#include <linux/delay.h>
 #include <linux/idr.h>
 #include <linux/init.h>
+#include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -140,6 +142,8 @@ static int aries_open_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	adev->pdev = pci_dev_get(pdev);
 	adev->index = minor;
 	atomic_set(&adev->removing, 0);
+	atomic_set(&adev->hw_gone, 0);
+	atomic_set(&adev->irq_storm_count, 0);
 	atomic_set(&adev->active_fds, 0);
 	atomic_set(&adev->active_mmaps, 0);
 	mutex_init(&adev->dev_lock);
@@ -277,19 +281,43 @@ static pci_ers_result_t aries_slot_reset(struct pci_dev *pdev)
 	return PCI_ERS_RESULT_RECOVERED;
 }
 
+#define ARIES_ERR_RESUME_WAIT_MS 5000U
+
 static void aries_err_resume(struct pci_dev *pdev)
 {
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
+	ktime_t deadline;
+	bool locked = false;
 
-	if (adev) {
-		down_write(&adev->io_sem);
-		atomic_set(&adev->removing, 0);
-		atomic_set(&adev->dma_dead, 0);
-		aries_pci_hw_resume(adev);
-		up_write(&adev->io_sem);
-		aries_core_wake_all(adev);
-		aries_dma_wake_all(adev);
+	if (!adev)
+		return;
+
+	/*
+	 * Bound io_sem acquisition inside AER/DPC recovery so a user thread
+	 * blocked in GUP/copy_from_user on FUSE/NFS cannot stall root-port
+	 * error recovery indefinitely. On timeout, fail safe (removing = 1).
+	 */
+	deadline = ktime_add_ms(ktime_get(), ARIES_ERR_RESUME_WAIT_MS);
+	for (;;) {
+		if (down_write_trylock(&adev->io_sem)) {
+			locked = true;
+			break;
+		}
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		msleep(10);
 	}
+	if (!locked) {
+		dev_err(&pdev->dev,
+			"err_resume timed out waiting for io_sem; leaving device offline until rebind\n");
+		return;
+	}
+
+	atomic_set(&adev->dma_dead, 0);
+	aries_pci_hw_resume(adev);
+	up_write(&adev->io_sem);
+	aries_core_wake_all(adev);
+	aries_dma_wake_all(adev);
 }
 
 static const struct pci_error_handlers aries_open_err_handlers = {
