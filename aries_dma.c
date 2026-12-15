@@ -11,6 +11,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
 #include <linux/highmem.h>
+#include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
 #include <linux/mm.h>
@@ -33,11 +34,11 @@
 #define ARIES_DMA_IRQ_ERR      BIT(1)
 #define ARIES_DMA_IRQ_IF_PCI   0x2U
 
-#define ARIES_DMA_STATUS_DONE_MASK  0x000000FFU
 #define ARIES_DMA_STATUS_ERR_MASK   0x000F0FA8U
 #define ARIES_DMA_STATUS_STOPPED    BIT(6)
 #define ARIES_DMA_STATUS_LEN_OK     BIT(0)
 #define ARIES_DMA_STATUS_EOC_OK     BIT(2)
+#define ARIES_DMA_STATUS_OK         (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK)
 
 #define ARIES_DMA_DEFAULT_POLL_US   20000U
 #define ARIES_DMA_STOP_TIMEOUT_MS   10U
@@ -119,55 +120,55 @@ static bool is_l2sram_overlap(u64 addr, u64 size)
 	return false;
 }
 
-/*
- * Stop a PLDA DMA channel and poll DREG_STATUS until quiescent is confirmed.
- * Returns 0 only when the engine is provably stopped/completed.
- * When aborting an in-flight channel (was_running && aborting), require
- * ARIES_DMA_STATUS_STOPPED as proof that hardware halted the channel.
- */
-static int dma_chan_stop(struct aries_open_dev *adev, enum aries_dma_chan chan, bool aborting)
+enum dma_stop_reason {
+	DMA_CHECK_IDLE,
+	DMA_COMPLETED,
+	DMA_ABORT,
+};
+
+/* A submitted abort needs a fresh STOPPED even if enable already reads zero. */
+static int dma_chan_stop(struct aries_open_dev *adev, enum aries_dma_chan chan,
+			 enum dma_stop_reason reason, u32 stale)
 {
+	void __iomem *base;
 	ktime_t deadline;
-	u32 orig_ctrl, ctrl, cur_ctrl, status;
+	u32 ctrl, status;
 	bool was_running;
 	int iter = 0;
 
 	if (!adev->bar_dma || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
 
-	orig_ctrl = ioread32(adev->bar_dma +
-			     ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
-			      (size_t)ARIES_DREG_CONTROL) * 4);
-	if (orig_ctrl == 0xFFFFFFFFU)
+	base = adev->bar_dma + (ARIES_BREG_DMA_BASE + chan * 16) * 4;
+	ctrl = ioread32(base + ARIES_DREG_CONTROL * 4);
+	if (ctrl == U32_MAX)
 		return -ENODEV;
 
-	was_running = (orig_ctrl & BIT(0)) != 0;
+	was_running = ctrl & BIT(0);
 	if (was_running) {
-		ctrl = orig_ctrl & ~BIT(0);
-		iowrite32(ctrl, adev->bar_dma +
-			  ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
-			   (size_t)ARIES_DREG_CONTROL) * 4);
+		if (reason == DMA_CHECK_IDLE) {
+			reason = DMA_ABORT;
+			stale = ioread32(base + ARIES_DREG_STATUS * 4);
+			if (stale == U32_MAX)
+				return -ENODEV;
+		}
+		iowrite32(ctrl & ~BIT(0), base + ARIES_DREG_CONTROL * 4);
 	}
 
 	deadline = ktime_add_ms(ktime_get(), ARIES_DMA_STOP_TIMEOUT_MS);
 	for (;;) {
-		cur_ctrl = ioread32(adev->bar_dma +
-				    ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
-				     (size_t)ARIES_DREG_CONTROL) * 4);
-		status = ioread32(adev->bar_dma +
-				  ((size_t)ARIES_BREG_DMA_BASE + (size_t)chan * 16 +
-				   (size_t)ARIES_DREG_STATUS) * 4);
-		if (status == 0xFFFFFFFFU || cur_ctrl == 0xFFFFFFFFU)
+		ctrl = ioread32(base + ARIES_DREG_CONTROL * 4);
+		status = ioread32(base + ARIES_DREG_STATUS * 4);
+		if (status == U32_MAX || ctrl == U32_MAX)
 			return -ENODEV;
-		if (status & ARIES_DMA_STATUS_STOPPED)
-			return 0;
-		if (!(aborting && was_running) && !(cur_ctrl & BIT(0)) &&
-		    (status & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK |
-			       ARIES_DMA_STATUS_ERR_MASK)))
-			return 0;
-		/* If channel was never enabled and reports idle (0), it is quiescent */
-		if (!was_running && status == 0 && !(cur_ctrl & BIT(0)))
-			return 0;
+		stale &= status;
+		if (!(ctrl & BIT(0))) {
+			if (status & ARIES_DMA_STATUS_STOPPED & ~stale)
+				return 0;
+			if (reason != DMA_ABORT && ((status & ARIES_DMA_STATUS_OK) ||
+						    (!was_running && !status)))
+				return 0;
+		}
 		if (ktime_after(ktime_get(), deadline))
 			break;
 		if (iter++ < 20)
@@ -195,7 +196,7 @@ int aries_dma_stop_all(struct aries_open_dev *adev)
 	int c, ret = 0;
 
 	for (c = 0; c < ARIES_DMA_CHAN_MAX; c++) {
-		int r = dma_chan_stop(adev, (enum aries_dma_chan)c, true);
+		int r = dma_chan_stop(adev, (enum aries_dma_chan)c, DMA_CHECK_IDLE, 0);
 
 		if (r < 0) {
 			/* A disconnected function cannot pass a probe or reset check. */
@@ -542,7 +543,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 			  bool use_poll, u32 poll_timeout_us, bool *stop_failed_out)
 {
 	enum aries_dma_chan chan;
-	u32 ctrl, st;
+	u32 ctrl, st, before, stale, irq_mask;
 	ssize_t ret;
 	int stop_rc;
 	bool completed = false;
@@ -569,8 +570,53 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 		goto out_unlock;
 	}
 
-	/* Clear any stale bridge completion/error status for this channel before starting */
-	aries_breg_write(adev, BIT(chan) | BIT(chan + 8), ARIES_BREG_ISTATUS_HOST);
+	/* Do not expose new descriptor addresses to a previous transfer. */
+	ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
+	if (ctrl == 0xFFFFFFFFU) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	if (ctrl & BIT(0)) {
+		stop_rc = dma_chan_stop(adev, chan, DMA_CHECK_IDLE, 0);
+		if (stop_rc < 0) {
+			dma_mark_dead(adev, chan, aries_dreg_read(adev, chan, ARIES_DREG_STATUS));
+			ret = -EIO;
+			goto out_unlock;
+		}
+		ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
+		if (ctrl == 0xFFFFFFFFU) {
+			ret = -ENODEV;
+			goto out_unlock;
+		}
+	}
+
+	before = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
+	if (before == U32_MAX) {
+		ret = -ENODEV;
+		goto out_unlock;
+	}
+	irq_mask = BIT(chan) | BIT(chan + 8);
+	aries_breg_write(adev, irq_mask, ARIES_BREG_ISTATUS_HOST);
+	/*
+	 * If DONE is latched, a short transfer may finish before we see it
+	 * clear. Flush the W1C and drain handlers that sampled the old IRQ
+	 * before using a new IRQ as independent completion evidence.
+	 */
+	if (before & ARIES_DMA_STATUS_OK) {
+		u32 pending = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
+
+		if (pending & irq_mask) {
+			ret = pending == U32_MAX ? -ENODEV : -EIO;
+			goto out_unlock;
+		}
+		synchronize_irq(pci_irq_vector(adev->pdev, adev->irq_vectors >= 32 ? chan : 0));
+		if (adev->irq_vectors >= 32)
+			synchronize_irq(pci_irq_vector(adev->pdev, chan + 8));
+	}
+	if (atomic_read(&adev->removing) || atomic_read(&adev->dma_dead)) {
+		ret = atomic_read(&adev->removing) ? -ENODEV : -EIO;
+		goto out_unlock;
+	}
 	WRITE_ONCE(adev->dma_chans[chan].state, ARIES_DMA_STATE_READY);
 
 	aries_dreg_write(adev, lower_32_bits(src_addr), chan, ARIES_DREG_SRC_ADDR_L);
@@ -586,25 +632,6 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 		aries_dreg_write(adev, ARIES_DMA_IF_PCI, chan, ARIES_DREG_DST_PARAM);
 	}
 
-	ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
-	if (ctrl == 0xFFFFFFFFU) {
-		ret = -ENODEV;
-		goto out_unlock;
-	}
-	if (ctrl & BIT(0)) {
-		stop_rc = dma_chan_stop(adev, chan, true);
-		if (stop_rc < 0) {
-			dma_mark_dead(adev, chan, aries_dreg_read(adev, chan, ARIES_DREG_STATUS));
-			ret = -EIO;
-			goto out_unlock;
-		}
-		ctrl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
-		if (ctrl == 0xFFFFFFFFU) {
-			ret = -ENODEV;
-			goto out_unlock;
-		}
-	}
-
 	ctrl &= ~0x00003FFFU;
 	if (sg_mode) {
 		ctrl &= ~0x1F000008U;
@@ -614,23 +641,29 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 
 	ctrl |= BIT(0);
 	ctrl |= (ARIES_DMA_SE_LENGTH | ARIES_DMA_SE_ERROR) << 4;
-	if (!use_poll) {
+	if (!use_poll || (before & ARIES_DMA_STATUS_OK)) {
 		ctrl |= (ARIES_DMA_IRQ_END | ARIES_DMA_IRQ_ERR) << 8;
 		ctrl |= (ARIES_DMA_IRQ_IF_PCI << 12);
 	}
 
 	aries_dreg_write(adev, xfer_len, chan, ARIES_DREG_LENGTH);
 	aries_dreg_write(adev, ctrl, chan, ARIES_DREG_CONTROL);
+	st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
+	/* Only bits observed continuously since before enable are stale. */
+	stale = before & st;
+	if (st == U32_MAX) {
+		ret = -ENODEV;
+		goto out_stop;
+	}
 
 	/* R1 one-shot silicon telemetry: verify DREG_STATUS clears on >= 1 MiB IRQ start */
 	if (!use_poll && xfer_len >= (1U << 20) && atomic_cmpxchg(&r1_probe_logged, 0, 1) == 0) {
-		u32 inflight_st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 		u32 inflight_ctl = aries_dreg_read(adev, chan, ARIES_DREG_CONTROL);
 		u32 inflight_prc = aries_dreg_read(adev, chan, ARIES_DREG_PRC_LENGTH);
 
 		dev_info(&adev->pdev->dev,
-			 "DMA R1 inflight check ch%d len=%u: st=0x%08x ctl=0x%08x prc=%u\n",
-			 chan, xfer_len, inflight_st, inflight_ctl, inflight_prc);
+			 "DMA R1 inflight check ch%d len=%u: st=0x%08x ctl=0x%08x prc=%u before=0x%08x\n",
+			 chan, xfer_len, st, inflight_ctl, inflight_prc, before);
 	}
 
 	if (use_poll) {
@@ -644,23 +677,25 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 				ret = -ENODEV;
 				goto out_stop;
 			}
-			st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 			if (st == 0xFFFFFFFFU) {
 				ret = -ENODEV;
 				goto out_stop;
 			}
-			if (st & ARIES_DMA_STATUS_ERR_MASK) {
+			if ((st & ARIES_DMA_STATUS_ERR_MASK) ||
+			    READ_ONCE(adev->dma_chans[chan].state) == ARIES_DMA_STATE_ERR) {
 				ret = -EIO;
 				goto out_stop;
 			}
-			if (st & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK)) {
-				aries_breg_write(adev, BIT(chan) | BIT(chan + 8),
-						 ARIES_BREG_ISTATUS_HOST);
+			stale &= st;
+			if ((st & ARIES_DMA_STATUS_OK) &&
+			    ((st & ARIES_DMA_STATUS_OK & ~stale) ||
+			     READ_ONCE(adev->dma_chans[chan].state) == ARIES_DMA_STATE_OK)) {
+				aries_breg_write(adev, irq_mask, ARIES_BREG_ISTATUS_HOST);
 				completed = true;
 				ret = (ssize_t)xfer_len;
 				goto out_stop;
 			}
-			if (st & ARIES_DMA_STATUS_STOPPED) {
+			if (st & ARIES_DMA_STATUS_STOPPED & ~stale) {
 				ret = -EIO;
 				goto out_stop;
 			}
@@ -678,6 +713,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 				cond_resched();
 			else
 				usleep_range(20, 50);
+			st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 		}
 	} else {
 		long rem = wait_event_interruptible_timeout(
@@ -713,8 +749,9 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 			ret = -ENODEV;
 			goto out_stop;
 		}
+		stale &= st;
 		if (READ_ONCE(adev->dma_chans[chan].state) == ARIES_DMA_STATE_OK &&
-		    (st & (ARIES_DMA_STATUS_LEN_OK | ARIES_DMA_STATUS_EOC_OK)) &&
+		    (st & ARIES_DMA_STATUS_OK) &&
 		    !(st & ARIES_DMA_STATUS_ERR_MASK)) {
 			completed = true;
 			ret = (ssize_t)xfer_len;
@@ -724,7 +761,7 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 	}
 
 out_stop:
-	stop_rc = dma_chan_stop(adev, chan, !completed);
+	stop_rc = dma_chan_stop(adev, chan, completed ? DMA_COMPLETED : DMA_ABORT, stale);
 	if (stop_rc < 0 && !(stop_rc == -ENODEV && aries_pci_disconnected(adev->pdev))) {
 		u32 cur_st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 
