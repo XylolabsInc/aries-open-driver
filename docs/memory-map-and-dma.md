@@ -9,31 +9,31 @@ MLA100 exposes a PCIe 4.0 x8 endpoint (`16 GT/s`, PCI ID `0x209F:0x0000`) with t
 | BAR | Kernel mapping | Required min length | Device physical window | BAR byte offset | Purpose |
 | --- | --- | --- | --- | --- | --- |
 | BAR0 | `pci_iomap` (UC) | `0x500` | Bridge & DMA regs | `0x0000_0000` | PLDA PCIe bridge IRQ regs (`0x180..0x1B4`), 4 SG-DMA channels (`0x400..0x4FC`) |
-| BAR2 | `pci_iomap` (UC) | `0x00FC_20000` (`BAR_OFF + 0x10000`) | `0x0_1000_0000 .. 0x0_1001_0000` (`SYS_REG`) | `0x00F8_00000` | System regs (32-bit `read`/`write` only; no `mmap`) |
-| BAR2 | `pci_iomap` (UC) | `0x00FC_20000` | `0x0_1030_0000 .. 0x0_1031_0000` (`NPU_REG`) | `0x00FC_10000` | Core ctl/status/CQ, debug dep counters, clock gates, PMIC/temp, `NPU_DONE_TOGGLE` (`mmap` UC) |
+| BAR2 | `pci_iomap` (UC) | `0x0FC2_0000` (`BAR_OFF + 0x10000`) | `0x0_1000_0000 .. 0x0_1001_0000` (`SYS_REG`) | `0x0F80_0000` | System regs (32-bit `read`/`write` only; no `mmap`) |
+| BAR2 | `pci_iomap` (UC) | `0x0FC2_0000` | `0x0_1030_0000 .. 0x0_1031_0000` (`NPU_REG`) | `0x0FC1_0000` | Core ctl/status/CQ, debug dep counters, clock gates, PMIC/temp, `NPU_DONE_TOGGLE` (`mmap` UC) |
 | BAR4 | `ioremap_wc` (WC) | `0x2000_0000` (512 MiB) | `0x1_0000_0000 .. 0x1_2000_0000` (`INTERNAL`) | `0x0000_0000` | On-chip core IMEM, per-core RMI SRAM, cluster internal SRAM (`mmap` WC) |
 
 ### Key BAR2 Register Offsets
 
-Device physical `NPU_REG` window (`0x0103_00000`, at `BAR2 + 0x00FC_10000`).
+Device physical `NPU_REG` window (`0x0_1030_0000`, at `BAR2 + 0x0FC1_0000`).
 
 | Physical address | Name | Purpose |
 | --- | --- | --- |
-| `0x0103_00000 + cl*0x1000 + hc*0x100` | `CORE_STATUS` | Per-core status word (`core_st`) |
-| `0x0103_00008 + cl*0x1000 + hc*0x100` | `CORE_CONTROL` | Run/stop/reset/CQ (`0x01` start, `0x02` stop, `0x08` soft-reset, `0x80` CQ) |
-| `0x0103_0000C + cl*0x1000 + hc*0x100` | `CORE_CMD_IN` | CQ FIFO write (`0x88`, `0xC1`, `cq_val`, `0x00`) |
-| `0x0103_00010 + cl*0x1000 + hc*0x100` | `CORE_DBG_CFG` | Debug dep counter bank select (`0x0` run, `0x2` done) |
-| `0x0103_00028 + idx*4 + cl*0x1000 + hc*0x100` | `CORE_DBG_DEP[0..11]` | 12 per-core debug dep counters sampled during quiesce |
-| `0x0103_00938 + cl*0x1000` | `CLUSTER_IRQ` | Per-cluster IRQ status/clear |
-| `0x0103_02014` / `0x0103_02018` | `CLK_GATE_TOP` / `CLK_GATE_SUB` | Active (`0x0`/`0x0`) vs idle clock gating (`0x1`/`0xC`) |
-| `0x0103_02040..0x0103_0204C` | `POWER_EXTRA_{0,1}` / `POWER_TOTAL_{0,1}` | Dual-word PMIC sensor regs |
-| `0x0103_02050..0x0103_02068` | `MON_CONTROL2`, `MON_STATUS{,2}`, `CLOCK_{NPU,NOC}`, `MON_CONTROL` | Clocks, temps, fan duty, throttle level, chip ID, extra PMIC selector |
-| `0x0103_02074` / `0x0103_02078` | `FW_CRC` / `FW_VERSION` | Patch/CRC (`0xCCCCxxxx`), `(major << 16) | minor` |
-| `0x0103_0207C` | `NPU_DONE_TOGGLE` | 10-bit completion toggle bitmap (bit `seq` flips on finish) |
+| `0x0_1030_0000 + cl*0x1000 + hc*0x100` | `CORE_STATUS` | Per-core status word (`core_st`) |
+| `0x0_1030_0008 + cl*0x1000 + hc*0x100` | `CORE_CONTROL` | Run/stop/reset/CQ (`0x01` start, `0x02` stop, `0x08` soft-reset, `0x80` CQ) |
+| `0x0_1030_000C + cl*0x1000 + hc*0x100` | `CORE_CMD_IN` | CQ FIFO write (`0x88`, `0xC1`, `cq_val`, `0x00`) |
+| `0x0_1030_0010 + cl*0x1000 + hc*0x100` | `CORE_DBG_CFG` | Debug dep counter bank select (`0x0` run, `0x2` done) |
+| `0x0_1030_0028 + idx*4 + cl*0x1000 + hc*0x100` | `CORE_DBG_DEP[0..11]` | 12 per-core debug dep counters sampled during quiesce |
+| `0x0_1030_0938 + cl*0x1000` | `CLUSTER_IRQ` | Per-cluster IRQ status/clear |
+| `0x0_1030_2014` / `0x0_1030_2018` | `CLK_GATE_TOP` / `CLK_GATE_SUB` | Active (`0x0`/`0x0`) vs idle clock gating (`0x1`/`0xC`) |
+| `0x0_1030_2040..0x0_1030_204C` | `POWER_EXTRA_{0,1}` / `POWER_TOTAL_{0,1}` | Dual-word PMIC sensor regs |
+| `0x0_1030_2050..0x0_1030_2068` | `MON_CONTROL2`, `MON_STATUS{,2}`, `CLOCK_{NPU,NOC}`, `MON_CONTROL` | Clocks, temps, fan duty, throttle level, chip ID, extra PMIC selector |
+| `0x0_1030_2074` / `0x0_1030_2078` | `FW_CRC` / `FW_VERSION` | Patch/CRC (`0xCCCCxxxx`), `(major << 16) | minor` |
+| `0x0_1030_207C` | `NPU_DONE_TOGGLE` | 10-bit completion toggle bitmap (bit `seq` flips on finish) |
 
 ### Key BAR4 Internal Windows
 
-40-bit internal SRAM window from `0x1_0000_0000`:
+Internal SRAM window from `0x1_0000_0000` (all NPU physical ranges fit in 36 bits, `<= 0xF_FFFF_FFFF`; DMA bank fields carry bits `35:32`):
 
 | Physical range | Region | Host DMA | Host `mmap` (WC) |
 | --- | --- | --- | --- |
@@ -46,13 +46,13 @@ Device physical `NPU_REG` window (`0x0103_00000`, at `BAR2 + 0x00FC_10000`).
 | `0x1_1880_0000` / `0x1_18C0_0000` | Cluster 1 global core IMEM / RMI SRAM | Allowed | Allowed |
 | `0x1_1900_0000 .. 0x1_1A00_0000` | Cluster 1 L2 SRAM | Rejected (`-EINVAL`) | Within BAR4 window |
 
-`aries_dma.c` rejects any host DMA overlapping Cluster 0 or 1 L2 SRAM (`is_l2sram_overlap`) with `-EINVAL`.
+`aries_dma.c` rejects any host DMA overlapping Cluster 0 or 1 L2 SRAM (`is_l2sram_overlap`) with `-EINVAL`; 4-byte BAR read/write (`aries_pci_bar_rw`) and BAR4 `mmap` still reach that window.
 
 ## On-Card DDR Banks and Allocator
 
 LPDDR4X starts at `ARIES_DRAM_BASE_ADDR = 0x8_0000_0000` in `4 GiB` (`0x1_0000_0000`) banks.
 
-- Bank count: `num_banks = clamp((1 << (card.dram_type + 1)) / 4, 1, 8)`. A 16 GiB MLA100 exposes 4 banks (`0x8_0000_0000`, `0x9_0000_0000`, `0xA_0000_0000`, `0xB_0000_0000`); a 32 GiB card supports up to 8 (`0x8_0000_0000 .. 0xF_FFFF_FFFF`).
+- Bank count: `num_banks = clamp((1 << (card.dram_type + 1)) / 4, 1, 8)` (`ARIES_MAX_DDR_BANKS = 8`). A 16 GiB MLA100 exposes 4 banks (`0x8_0000_0000`, `0x9_0000_0000`, `0xA_0000_0000`, `0xB_0000_0000`). The driver allocator supports up to 8 banks (`32 GiB`, `0x8_0000_0000 .. 0xF_FFFF_FFFF`), while `aries-open-runtime` caps at 4 banks (`ARIES_MAX_DDR_BANKS = 4`), so 32 GiB cards are not supported end to end.
 - Dual RB-tree allocator (`aries_mm.c`): each bank keeps `addr_tree` (O(log N) coalescing and fixed reservations) and `size_tree` (`dup_list`, best-fit). Each allocation pre-allocates `spare_fblk` so free and crash teardown cannot fail coalescing under memory pressure.
 - Single-bank rule: one `ARIES_IOC_ALLOC_NPU_DDR` allocates a contiguous span inside one `4 GiB` bank. Non-zero `phy_addr` reserves an exact address; `0` runs best-fit across banks with `1ULL << byte_alignment`.
 - Multi-bank models: workloads over `4 GiB` (`Llama-3.1-8B-Instruct` at `7,550.8 MiB`, `skt/A.X-3.1-Light` W8A8 at `6,546.94 MiB`) allocate per bank (e.g., Bank 0 + Bank 1, or all 4 banks for 225 resident subgraphs) and relocate instructions in userspace.

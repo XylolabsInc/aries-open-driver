@@ -4,7 +4,7 @@ Diagnostics and recovery paths for `aries_open.ko` (`aries_core.c`, `aries_dma.c
 
 ## Core Hang Classes and `core_st` Diagnostics
 
-When `ARIES_IOC_WAIT_DONE` expires without a toggle on `NPU_DONE_TOGGLE` (`0x0103_0207C`), `log_wait_timeout_diag()` prints:
+When `ARIES_IOC_WAIT_DONE` expires without a toggle on `NPU_DONE_TOGGLE` (`0x0_1030_207C`), `log_wait_timeout_diag()` prints:
 
 ```text
 wait_done timeout seq=<S> (cl<C> hc<H>): toggle=0x... prev=0x... istatus=0x... imask=0x... clk_top=0x... clk_sub=0x... cl_irq=[0x...,0x...] core_st=0x... core_ctl=0x...
@@ -17,7 +17,7 @@ wait_done timeout seq=<S> (cl<C> hc<H>): toggle=0x... prev=0x... istatus=0x... i
 | `toggle` vs `prev` | Bit `seq` differs when done | Bit flipped: `aries_core_wait_done` recovers via toggle poll (`recovered via toggle poll (missed IRQ)`). Identical: core never signaled completion. |
 | `clk_top`, `clk_sub` | `0x0`, `0x0` with open active FD or VMA | Non-zero (`0x1`/`0xC`): card remained clock-gated when work posted. |
 | `cl_irq` | `0x0` when idle | Non-zero: latched cluster IRQ (cleared by `stop_and_quiesce_cores()` on release). |
-| `core_st` | Core status at `0x0103_00000 + cl*0x1000 + hc*0x100` | Persistent non-idle across `STOP` (`0x02`) and soft-reset (`0x08 -> 0x00`): wedged core compute/DMA pipeline. |
+| `core_st` | Core status at `0x0_1030_0000 + cl*0x1000 + hc*0x100` | Persistent non-idle across `STOP` (`0x02`) and soft-reset (`0x08 -> 0x00`): wedged core compute/DMA pipeline. |
 | `core_ctl` | `0x00` (direct) or `0x80` (CQ) | `0xFFFFFFFF`: PCIe link dropped or device offline. |
 
 ### Hang Classes and Recovery Ladder

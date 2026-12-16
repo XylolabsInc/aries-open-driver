@@ -6,7 +6,7 @@ Userspace ABI and host OS interfaces in `aries_open.ko` (`uapi/aries_open_uapi.h
 
 Each probed PCI function registers `/dev/aries<N>` (`major` via `alloc_chrdev_region`, IDA minor `0..255`, mode `0660`).
 
-- Active open (`open("/dev/aries0", O_RDWR)`): allocates per-FD `ddr_allocs` and `dma_ctxs` rhashtables, registers TGID in `proc_table`, and increments `active_fds`. On `0 -> 1` (with `active_mmaps == 0`), clears idle gating by writing `0x0` to `CLK_GATE_SUB` (`0x0103_02018`) and `CLK_GATE_TOP` (`0x0103_02014`), polls `CLOCK_NPU` up to `20 ms` for PLL ramp (`> 100 MHz`), and disables zero-fan mode.
+- Active open (`open("/dev/aries0", O_RDWR)`): allocates per-FD `ddr_allocs` and `dma_ctxs` rhashtables, registers TGID in `proc_table`, and increments `active_fds`. On `0 -> 1` (with `active_mmaps == 0`), clears idle gating by writing `0x0` to `CLK_GATE_SUB` (`0x0_1030_2018`) and `CLK_GATE_TOP` (`0x0_1030_2014`), polls `CLOCK_NPU` up to `20 ms` for PLL ramp (`> 100 MHz`), and disables zero-fan mode.
 - Monitor open (`open("/dev/aries0", O_RDONLY | O_SYNC)`): sets `monitor_mode = true`, increments `ref_count.monitor` without waking clocks, allows read-only telemetry/info/snapshot ioctls and 32-bit BAR reads, and rejects mutating ioctls (`-ENOTTY`), writes (`-EACCES`), and `mmap` (`-EACCES`).
 - Active close (`aries_cdev_release`): releases snapshots, stops and releases owned cores, frees per-FD DDR allocations, unpins per-FD DMA contexts, and when `active_fds == 0` and `active_mmaps == 0`, restores zero-fan mode and gates clocks (`CLK_GATE_TOP = 0x1`, `CLK_GATE_SUB = 0xC`).
 
@@ -24,7 +24,7 @@ Magic byte is `'A'` (`0x41`). Struct sizes are enforced by `BUILD_BUG_ON` in `ar
 | `7` | `ARIES_IOC_GET_TEMPERATURE` | `_IO` -> `long` | Allowed | Bus temperature in C (`s8`) |
 | `8` | `ARIES_IOC_GET_CLOCK_NPU` | `_IO` -> `long` | Allowed | Active NPU clock in Hz (nominal `1,250,000,000`) |
 | `9` | `ARIES_IOC_GET_CLOCK_NOC` | `_IO` -> `long` | Allowed | Active NoC clock in Hz (nominal `1,000,000,000`) |
-| `11` | `ARIES_IOC_GET_CRC` | `_IO` -> `long` | Allowed | Firmware CRC / patch word (`0x0103_02074`) |
+| `11` | `ARIES_IOC_GET_CRC` | `_IO` -> `long` | Allowed | Firmware CRC / patch word (`0x0_1030_2074`) |
 | `14..17` | `ARIES_IOC_GET_{TOTAL,EXTRA}_{POWER,CURRENT}` | `_IO` -> `long` | Allowed | Total or extra PMIC rail power (`mW`) and current (`mA`) |
 | `23` | `ARIES_IOC_GET_MONITOR_INFO` | `_IOWR` `struct aries_core_monitor_req` (48 B) | Allowed | Copies `128 x 10` per-core timestamp ring (`struct time_est`, 24 B each) and ring heads |
 | `24` | `ARIES_IOC_POST_INFER_CQ` | `_IOW` `struct aries_core_selection_with_value` (16 B) | Rejected | CQ trigger (`0x80` on `CORE_CONTROL`, then `0x88, 0xC1, value, 0x00` on `CORE_CMD_IN`) |
@@ -78,7 +78,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 - `ARIES_LOCK_CORE_SINGLE`: selects local cores (`1..4`, `6..9`), grants one free core in FIFO waiter order.
 - `ARIES_LOCK_CORE_CLUSTER`: requires the cluster global bit plus all 4 local bits (`{0..4}` and/or `{5..9}`), grants one free cluster atomically.
 - `ARIES_LOCK_CORE_ALL`: requires all 10 bits, grants both clusters atomically.
-- Completion IRQs: `ARIES_IMASK_HOST_ACTIVE` enables DMA done (`bits 3:0`), DMA error (`bits 11:8`), and NPU done (`bit 24`). In 32-vector MSI/MSI-X mode, vectors `0..3` and `8..11` handle DMA directly and vector `24` wakes the threaded NPU handler; 1-vector mode dispatches all sources on vector `0`. `aries_core_irq_notify()` XORs `NPU_DONE_TOGGLE` (`0x0103_0207C`) against `npu_done_prev`.
+- Completion IRQs: `ARIES_IMASK_HOST_ACTIVE` enables DMA done (`bits 3:0`), DMA error (`bits 11:8`), and NPU done (`bit 24`). In 32-vector MSI/MSI-X mode, vectors `0..3` and `8..11` handle DMA directly and vector `24` wakes the threaded NPU handler; 1-vector mode dispatches all sources on vector `0`. `aries_core_irq_notify()` XORs `NPU_DONE_TOGGLE` (`0x0_1030_207C`) against `npu_done_prev`.
 
 ## Linux `hwmon` Sensors and PMIC Decoders
 
