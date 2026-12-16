@@ -360,6 +360,7 @@ struct aries_open_dev {
 	u32 imask_saved;
 	atomic_t removing;
 	atomic_t hw_gone;
+	atomic_t suspended;
 	atomic_t irq_storm_count;
 	atomic_t irq_thread_active;
 	spinlock_t imask_lock;

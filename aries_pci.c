@@ -104,15 +104,17 @@ bool aries_open_confirm_online(struct aries_open_dev *adev)
 {
 	if (!adev || !adev->pdev || atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
 		return false;
-	/*
-	 * Recoverable AER/DPC freeze (or permanent failure) marks the channel
-	 * offline; the fast check already blocks MMIO, so return false without
-	 * latching hw_gone or logging a misleading unplug error.
-	 */
-	if (pci_channel_offline(adev->pdev))
-		return false;
-	if (pci_device_is_present(adev->pdev))
-		return true;
+	if (!pci_dev_is_disconnected(adev->pdev)) {
+		/*
+		 * Recoverable AER/DPC freeze marks the channel offline without
+		 * permanent disconnect; return false without latching hw_gone or
+		 * logging a misleading unplug error.
+		 */
+		if (pci_channel_offline(adev->pdev))
+			return false;
+		if (pci_device_is_present(adev->pdev))
+			return true;
+	}
 	if (atomic_xchg(&adev->hw_gone, 1) == 0) {
 		dev_err(&adev->pdev->dev,
 			"PCIe device no longer present; latching hw_gone\n");
@@ -126,16 +128,17 @@ void aries_pci_rearm_imask(struct aries_open_dev *adev)
 {
 	unsigned long flags;
 
-	if (!aries_open_dev_online_fast(adev) || !aries_open_pci_online(adev->pdev))
+	if (!aries_open_dev_online_fast(adev) || atomic_read(&adev->suspended) ||
+	    !aries_open_pci_online(adev->pdev))
 		return;
 
 	spin_lock_irqsave(&adev->imask_lock, flags);
 	if (adev->bar_dma &&
 	    !atomic_read(&adev->removing) &&
 	    !atomic_read(&adev->hw_gone) &&
+	    !atomic_read(&adev->suspended) &&
 	    !pci_channel_offline(adev->pdev) &&
-	    !atomic_read(&adev->irq_thread_active) &&
-	    atomic_read(&adev->irq_storm_count) == 0) {
+	    !atomic_read(&adev->irq_thread_active)) {
 		u32 mask = adev->imask_saved ? adev->imask_saved : ARIES_IMASK_HOST_ACTIVE;
 
 		/* 0 -> readback -> mask generates a fresh 0->1 MSI edge for pending sources */
@@ -657,7 +660,8 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 	int loops;
 
 	(void)irq;
-	if (!aries_open_dev_online_fast(adev) || atomic_read(&adev->irq_thread_active))
+	if (!aries_open_dev_online_fast(adev) || atomic_read(&adev->suspended) ||
+	    atomic_read(&adev->irq_thread_active))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -687,7 +691,8 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 		}
 	}
 
-	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
+	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone) ||
+	    atomic_read(&adev->suspended))
 		return ret;
 
 	/*
@@ -698,7 +703,7 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 	if (mmio_dead) {
 		spin_lock_irqsave(&adev->imask_lock, flags);
 		if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone) &&
-		    !atomic_read(&adev->irq_thread_active))
+		    !atomic_read(&adev->suspended) && !atomic_read(&adev->irq_thread_active))
 			aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
 		spin_unlock_irqrestore(&adev->imask_lock, flags);
 		return ret;
@@ -709,7 +714,8 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 		bool wake = false;
 
 		spin_lock_irqsave(&adev->imask_lock, flags);
-		if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone)) {
+		if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone) &&
+		    !atomic_read(&adev->suspended)) {
 			aries_breg_write(adev, 0, ARIES_BREG_IMASK_HOST);
 			atomic_set(&adev->irq_thread_active, 1);
 			wake = true;
@@ -720,7 +726,7 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 
 	spin_lock_irqsave(&adev->imask_lock, flags);
 	if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone) &&
-	    !atomic_read(&adev->irq_thread_active))
+	    !atomic_read(&adev->suspended) && !atomic_read(&adev->irq_thread_active))
 		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
 	spin_unlock_irqrestore(&adev->imask_lock, flags);
 
@@ -746,11 +752,13 @@ static irqreturn_t aries_irq_single(int irq, void *data)
 	/* Re-read after final tail drain before escalating to avoid false storm wakes */
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
 	if (status != ARIES_INVALID_MMIO_VAL && (status & ARIES_IMASK_HOST_ACTIVE) &&
-	    !atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone)) {
+	    !atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone) &&
+	    !atomic_read(&adev->suspended)) {
 		bool wake = false;
 
 		spin_lock_irqsave(&adev->imask_lock, flags);
-		if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone)) {
+		if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone) &&
+		    !atomic_read(&adev->suspended)) {
 			aries_breg_write(adev, 0, ARIES_BREG_IMASK_HOST);
 			atomic_set(&adev->irq_thread_active, 1);
 			wake = true;
@@ -772,11 +780,13 @@ static irqreturn_t aries_irq_single_thread(int irq, void *data)
 	int loops;
 
 	(void)irq;
-	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
+	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone) ||
+	    atomic_read(&adev->suspended))
 		goto out_clear;
 
 	for (loops = 0; loops < ARIES_IRQ_THREAD_BUDGET; loops++) {
-		if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
+		if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone) ||
+		    atomic_read(&adev->suspended))
 			goto out_clear;
 		status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
 		if (status == ARIES_INVALID_MMIO_VAL) {
@@ -795,7 +805,8 @@ static irqreturn_t aries_irq_single_thread(int irq, void *data)
 		cond_resched();
 	}
 
-	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
+	if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone) ||
+	    atomic_read(&adev->suspended))
 		goto out_clear;
 
 	if (mmio_dead) {
@@ -820,12 +831,14 @@ static irqreturn_t aries_irq_single_thread(int irq, void *data)
 		for (rem = backoff_ms; rem > 0; ) {
 			unsigned int step = min(rem, 10U);
 
-			if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
+			if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone) ||
+			    atomic_read(&adev->suspended))
 				goto out_clear;
 			msleep(step);
 			rem -= step;
 		}
-		if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone))
+		if (atomic_read(&adev->removing) || atomic_read(&adev->hw_gone) ||
+		    atomic_read(&adev->suspended))
 			goto out_clear;
 		goto out_unmask;
 	}
@@ -840,7 +853,8 @@ out_unmask:
 	 */
 	spin_lock_irqsave(&adev->imask_lock, flags);
 	atomic_set(&adev->irq_thread_active, 0);
-	if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone))
+	if (!atomic_read(&adev->removing) && !atomic_read(&adev->hw_gone) &&
+	    !atomic_read(&adev->suspended))
 		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_IMASK_HOST);
 	spin_unlock_irqrestore(&adev->imask_lock, flags);
 	return IRQ_HANDLED;
@@ -859,7 +873,7 @@ static irqreturn_t aries_irq_dma_vec(int irq, void *data)
 	u32 status;
 
 	(void)irq;
-	if (!aries_open_dev_online_fast(adev))
+	if (!aries_open_dev_online_fast(adev) || atomic_read(&adev->suspended))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -880,7 +894,7 @@ static irqreturn_t aries_irq_npu_vec(int irq, void *data)
 	u32 status;
 
 	(void)irq;
-	if (!aries_open_dev_online_fast(adev))
+	if (!aries_open_dev_online_fast(adev) || atomic_read(&adev->suspended))
 		return IRQ_NONE;
 
 	status = aries_breg_read(adev, ARIES_BREG_ISTATUS_HOST);
@@ -1326,12 +1340,27 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 
 void aries_pci_hw_suspend(struct aries_open_dev *adev)
 {
+	unsigned long flags;
+
 	if (!aries_open_dev_online_fast(adev) || !aries_open_pci_online(adev->pdev))
 		return;
 	adev->imask_saved = ARIES_IMASK_HOST_ACTIVE;
+
+	/*
+	 * Gate shared legacy INTx / in-flight IRQ handlers from re-arming
+	 * IMASK_HOST before synchronizing and finalizing the suspend mask.
+	 */
+	spin_lock_irqsave(&adev->imask_lock, flags);
+	atomic_set(&adev->suspended, 1);
+	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
+	spin_unlock_irqrestore(&adev->imask_lock, flags);
+
 	disable_requested_irqs(adev);
+
+	spin_lock_irqsave(&adev->imask_lock, flags);
 	aries_breg_write(adev, 0x0, ARIES_BREG_IMASK_HOST);
 	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
+	spin_unlock_irqrestore(&adev->imask_lock, flags);
 }
 
 void aries_pci_hw_resume(struct aries_open_dev *adev)
@@ -1345,10 +1374,17 @@ void aries_pci_hw_resume(struct aries_open_dev *adev)
 		return;
 	}
 
-	/* Keep interrupts masked and W1C stale status before clearing removing (m1) */
+	/*
+	 * Keep interrupts masked and reset IRQ storm/thread state while
+	 * removing (AER) or suspended (PM) still gates the hard handler.
+	 */
+	spin_lock_irqsave(&adev->imask_lock, flags);
 	iowrite32(0x0, adev->bar_dma + (size_t)ARIES_BREG_IMASK_HOST * 4);
 	iowrite32(ARIES_IMASK_HOST_ACTIVE,
 		  adev->bar_dma + (size_t)ARIES_BREG_ISTATUS_HOST * 4);
+	atomic_set(&adev->irq_storm_count, 0);
+	atomic_set(&adev->irq_thread_active, 0);
+	spin_unlock_irqrestore(&adev->imask_lock, flags);
 
 	spin_lock_irqsave(&adev->done_lock, flags);
 	toggle = ioread32(adev->bar_reg +
@@ -1361,10 +1397,11 @@ void aries_pci_hw_resume(struct aries_open_dev *adev)
 	spin_unlock_irqrestore(&adev->done_lock, flags);
 
 	spin_lock_irqsave(&adev->imask_lock, flags);
-	atomic_set(&adev->irq_storm_count, 0);
-	atomic_set(&adev->irq_thread_active, 0);
-	aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
-	aries_breg_write(adev, mask, ARIES_BREG_IMASK_HOST);
+	atomic_set(&adev->suspended, 0);
+	if (!atomic_read(&adev->irq_thread_active)) {
+		aries_breg_write(adev, ARIES_IMASK_HOST_ACTIVE, ARIES_BREG_ISTATUS_HOST);
+		aries_breg_write(adev, mask, ARIES_BREG_IMASK_HOST);
+	}
 	spin_unlock_irqrestore(&adev->imask_lock, flags);
 	enable_requested_irqs(adev);
 }
