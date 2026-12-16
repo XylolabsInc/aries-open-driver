@@ -143,6 +143,7 @@ static int aries_open_probe(struct pci_dev *pdev, const struct pci_device_id *id
 	adev->index = minor;
 	atomic_set(&adev->removing, 0);
 	atomic_set(&adev->hw_gone, 0);
+	atomic_set(&adev->suspended, 0);
 	atomic_set(&adev->irq_storm_count, 0);
 	atomic_set(&adev->irq_thread_active, 0);
 	spin_lock_init(&adev->imask_lock);
