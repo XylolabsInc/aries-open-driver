@@ -12,16 +12,16 @@
 
 <p align="center"><b>Open-source Linux PCIe kernel driver for Mobilint ARIES (MLA100) NPUs</b></p>
 
-<p align="center"><a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md">Docs</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/memory-map-and-dma.md">Memory map &amp; DMA</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/device-interface.md">Device interface</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md">Troubleshooting</a></p>
+<p align="center"><a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md">Docs</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/memory-map-and-dma.md">Memory map &amp; DMA</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/device-interface.md">Device interface</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md">Troubleshooting</a> · <a href="https://github.com/XylolabsInc/aries-open-suite">Suite</a></p>
 
-Linux PCIe kernel module (`aries_open.ko`) for Mobilint ARIES / MLA100 (`0x209F:0x0000`) on Linux 5.15 through 7.0. Pairs with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler).
+Linux PCIe kernel module (`aries_open.ko`) for Mobilint ARIES / MLA100 (`0x209F:0x0000`) on Linux 5.15 through 7.0. Pairs with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime), [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler), and [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite).
 
 ## Capabilities
 
-- `/dev/aries<N>` ioctl ABI (`ARIES_IOC_*`) for 2 clusters x 5 cores (2 global, 8 local), on-card NPU DDR allocation, PLDA SG-DMA, and PMIC telemetry.
+- `/dev/aries<N>` ioctl ABI (`ARIES_IOC_*`) for 2 clusters x 5 cores (2 global, 8 local), NPU DDR allocation, PLDA SG-DMA, and PMIC telemetry.
 - `FAST_ABI v1`: polled DMA up to 64 KiB (`poll_dma_threshold`, `ARIES_OPEN_IOC_DMA_POLL`), batched CQ submission (`ARIES_OPEN_IOC_SUBMIT_BATCH`), and capability discovery (`ARIES_OPEN_IOC_FAST_INFO`).
-- Up to 32 MSI/MSI-X vectors with fallback to single-vector MSI or legacy INTx, plus Linux `hwmon` (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`) and sysfs chip/per-core attributes.
-- Per-FD DDR and pinned DMA tracking, DMA quarantine, post-quarantine PCI function reset (`pci_reset_function_locked`), hotplug guards (`pci_channel_offline`, `pci_device_is_present`), BAR `mmap` revocation, and PCIe error handlers.
+- Up to 32 MSI/MSI-X vectors with fallback to single-vector MSI or legacy INTx, Linux `hwmon` (`temp1..4`, `in0..1`, `curr1..2`, `power1..2`, `pwm1`), and sysfs chip/core attributes.
+- Per-FD DDR and pinned DMA tracking, DMA quarantine with post-quarantine PCI function reset (`pci_reset_function_locked`), hotplug guards (`pci_channel_offline`, `pci_device_is_present`), BAR `mmap` revocation, and PCIe error handlers.
 
 ## Build and DKMS install
 
