@@ -1,8 +1,8 @@
-# Memory Map, DDR Banks, and DMA
+# Memory map, DDR banks, and DMA
 
 PCIe BAR windows, LPDDR4X bank allocator, PLDA SG-DMA, IOMMU safety, and quarantine recovery in `aries-open-driver` (`aries_open.h`, `aries_pci.c`, `aries_mm.c`, `aries_dma.c`, `aries_main.c`).
 
-## PCIe BAR Layout
+## PCIe BAR layout
 
 MLA100 exposes a PCIe 4.0 x8 endpoint (`16 GT/s`, PCI ID `0x209F:0x0000`) with three active memory BARs.
 
@@ -13,7 +13,7 @@ MLA100 exposes a PCIe 4.0 x8 endpoint (`16 GT/s`, PCI ID `0x209F:0x0000`) with t
 | BAR2 | `pci_iomap` (UC) | `0x0FC2_0000` | `0x0_1030_0000 .. 0x0_1031_0000` (`NPU_REG`) | `0x0FC1_0000` | Core ctl/status/CQ, debug dep counters, clock gates, PMIC/temp, `NPU_DONE_TOGGLE` (`mmap` UC) |
 | BAR4 | `ioremap_wc` (WC) | `0x2000_0000` (512 MiB) | `0x1_0000_0000 .. 0x1_2000_0000` (`INTERNAL`) | `0x0000_0000` | On-chip core IMEM, per-core RMI SRAM, cluster internal SRAM (`mmap` WC) |
 
-### Key BAR2 Register Offsets
+### Key BAR2 register offsets
 
 Device physical `NPU_REG` window (`0x0_1030_0000`, at `BAR2 + 0x0FC1_0000`).
 
@@ -28,10 +28,10 @@ Device physical `NPU_REG` window (`0x0_1030_0000`, at `BAR2 + 0x0FC1_0000`).
 | `0x0_1030_2014` / `0x0_1030_2018` | `CLK_GATE_TOP` / `CLK_GATE_SUB` | Active (`0x0`/`0x0`) vs idle clock gating (`0x1`/`0xC`) |
 | `0x0_1030_2040..0x0_1030_204C` | `POWER_EXTRA_{0,1}` / `POWER_TOTAL_{0,1}` | Dual-word PMIC sensor regs |
 | `0x0_1030_2050..0x0_1030_2068` | `MON_CONTROL2`, `MON_STATUS{,2}`, `CLOCK_{NPU,NOC}`, `MON_CONTROL` | Clocks, temps, fan duty, throttle level, chip ID, extra PMIC selector |
-| `0x0_1030_2074` / `0x0_1030_2078` | `FW_CRC` / `FW_VERSION` | Patch/CRC (`0xCCCCxxxx`), `(major << 16) | minor` |
+| `0x0_1030_2074` / `0x0_1030_2078` | `FW_CRC` / `FW_VERSION` | Patch/CRC (`0xCCCCxxxx`), `(major << 16) \| minor` |
 | `0x0_1030_207C` | `NPU_DONE_TOGGLE` | 10-bit completion toggle bitmap (bit `seq` flips on finish) |
 
-### Key BAR4 Internal Windows
+### Key BAR4 internal windows
 
 Internal SRAM window from `0x1_0000_0000` (all NPU physical ranges fit in 36 bits, `<= 0xF_FFFF_FFFF`; DMA bank fields carry bits `35:32`):
 
@@ -48,7 +48,7 @@ Internal SRAM window from `0x1_0000_0000` (all NPU physical ranges fit in 36 bit
 
 `aries_dma.c` rejects any host DMA overlapping Cluster 0 or 1 L2 SRAM (`is_l2sram_overlap`) with `-EINVAL`; 4-byte BAR read/write (`aries_pci_bar_rw`) and BAR4 `mmap` still reach that window.
 
-## On-Card DDR Banks and Allocator
+## On-card DDR banks and allocator
 
 LPDDR4X starts at `ARIES_DRAM_BASE_ADDR = 0x8_0000_0000` in `4 GiB` (`0x1_0000_0000`) banks.
 
@@ -58,7 +58,7 @@ LPDDR4X starts at `ARIES_DRAM_BASE_ADDR = 0x8_0000_0000` in `4 GiB` (`0x1_0000_0
 - Multi-bank models: workloads over `4 GiB` (`Llama-3.1-8B-Instruct` at `7,550.8 MiB`, `skt/A.X-3.1-Light` W8A8 at `6,546.94 MiB`) allocate per bank (e.g., Bank 0 + Bank 1, or all 4 banks for 225 resident subgraphs) and relocate instructions in userspace.
 - Per-FD ownership: tracked in `afp->ddr_allocs` (`rhashtable` by `phy_addr`), returning an opaque monotonic `req.handle` (never a kernel pointer). Close or crash frees all owned blocks in `aries_mm_free_all`.
 
-## PLDA Scatter-Gather DMA Engine
+## PLDA scatter-gather DMA engine
 
 BAR0 exposes 4 PLDA SG-DMA channels at `ARIES_BREG_DMA_BASE = 256` (`0x400`), stride 16 dwords (`0x40` bytes):
 
@@ -67,7 +67,7 @@ BAR0 exposes 4 PLDA SG-DMA channels at `ARIES_BREG_DMA_BASE = 256` (`0x400`), st
 | `ch0`, `ch2` | `DMA_TO_DEVICE` (Host to Card) | `SRC = PCI (0x0)` -> `DST = AXI_MST0 (0x4)` | Round-robin (`tx_rr`) |
 | `ch1`, `ch3` | `DMA_FROM_DEVICE` (Card to Host) | `SRC = AXI_MST0 (0x4)` -> `DST = PCI (0x0)` | Round-robin (`rx_rr`) |
 
-### Descriptor Chain and Transfer Paths
+### Descriptor chain and transfer paths
 
 1. `pin_user_pages_fast(..., FOLL_LONGTERM)` pins user pages and charges `RLIMIT_MEMLOCK` via `account_locked_vm`.
 2. `sg_alloc_table_from_pages_segment` builds an SG table capped by `dma_max_mapping_size` (`dma_max_seg`), mapped via `dma_map_sg`.
@@ -79,7 +79,7 @@ BAR0 exposes 4 PLDA SG-DMA channels at `ARIES_BREG_DMA_BASE = 256` (`0x400`), st
    - `ARIES_IOC_DMA_ALLOC` pins a buffer once in `afp->dma_ctxs` (RCU `rhashtable`) for zero-repin `ARIES_IOC_DMA_TRANSACTION` / `ARIES_OPEN_IOC_DMA_POLL`. Subrange calls (`byte_offset != 0` or `byte_size != ctx->byte_size`) create a temporary mapping charged against pin quotas.
    - `pread`/`pwrite` at offset `>= 0x8_0000_0000` (or `INTERNAL` with `count != 4`) runs `aries_dma_direct_rw`, pinning only for that call.
 
-## Pinning Quotas and Runtime Chunking
+## Pinning quotas and runtime chunking
 
 Four independent safety caps govern host pinning:
 
@@ -93,13 +93,13 @@ Four independent safety caps govern host pinning:
 
 `aries-open-runtime` splits large uploads/downloads into `<= 64 MiB` chunks (`ARIES_DMA_CHUNK_BYTES`, default `64 MiB`) using one reusable page-aligned staging buffer.
 
-## IOMMU `DMA` Mode, Quarantine, and PCI Reset
+## IOMMU `DMA` mode, quarantine, and PCI reset
 
-### Strict IOMMU Translation
+### Strict IOMMU translation
 
 Keep the card in a singleton IOMMU group in strict `DMA` mode (`/sys/kernel/iommu_groups/<N>/type == DMA`), not `identity` or `DMA-FQ`. Stray bus-master transactions outside active `dma_map_sg` ranges then fault at the IOMMU instead of corrupting host RAM.
 
-### DMA Quiesce and Quarantine Graveyard
+### DMA quiesce and quarantine graveyard
 
 After every transfer (completion, timeout, signal, or error), `dma_submit()` calls `dma_chan_stop(adev, chan, !completed)`:
 
@@ -114,7 +114,7 @@ After every transfer (completion, timeout, signal, or error), `dma_submit()` cal
    - If reset fails, `aries_device_release()` retains the quarantined mappings and logs an error; recover via a cold power cycle.
 5. On probe (`aries_pci_hw_init`), the driver masks IRQs and runs `aries_dma_stop_all()` before `pci_set_master()`. If leftover DMA fails to quiesce, probe tries `pci_reset_function_locked(pdev)` and retries `aries_dma_stop_all()`; if still active, probe returns `-EIO`.
 
-## BAR `mmap` Safety and Revocation
+## BAR `mmap` safety and revocation
 
 `aries_pci_mmap_bar()` allows `VM_SHARED` mappings of two windows:
 

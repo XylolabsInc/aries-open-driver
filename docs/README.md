@@ -1,4 +1,4 @@
-# aries-open-driver Engineering Documentation
+# aries-open-driver documentation
 
 Reference for `aries_open.ko`, the Linux PCIe kernel module for Mobilint ARIES (MLA100) NPUs (`GPL-2.0-only`).
 
@@ -10,9 +10,9 @@ Reference for `aries_open.ko`, the Linux PCIe kernel module for Mobilint ARIES (
 | [device-interface.md](device-interface.md) | `/dev/aries<N>` standard ioctls, `FAST_ABI v1` (`0x80..0x82`), core locking and CQ submission, sysfs, `hwmon`/PMIC decoders, module params, and udev |
 | [troubleshooting.md](troubleshooting.md) | Hang classes (`core_st` diagnostics), PCI secondary-bus reset vs cold power cycle, DMA quarantine recovery, and errno triage |
 
-## Stack Cross-Links
+## Related repositories
 
-| Repository | Role | Engineering Docs |
+| Repository | Role | Docs |
 | --- | --- | --- |
 | [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite) | Umbrella workspace, hardware architecture, validation, and results | [Suite docs index](https://github.com/XylolabsInc/aries-open-suite/blob/main/docs/README.md) |
 | [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) | Pure-Rust `.mxq` v7/v8 runtime, core scheduler, `ImemTracker`, and LLM/VLM/ASR | [Runtime docs index](https://github.com/XylolabsInc/aries-open-runtime/blob/main/docs/README.md) |

@@ -1,8 +1,8 @@
-# Driver Troubleshooting and Recovery
+# Driver troubleshooting and recovery
 
 Diagnostics and recovery paths for `aries_open.ko` (`aries_core.c`, `aries_dma.c`, `aries_pci.c`, `aries_main.c`).
 
-## Core Hang Classes and `core_st` Diagnostics
+## Core hang classes and `core_st` diagnostics
 
 When `ARIES_IOC_WAIT_DONE` expires without a toggle on `NPU_DONE_TOGGLE` (`0x0_1030_207C`), `log_wait_timeout_diag()` prints:
 
@@ -10,7 +10,7 @@ When `ARIES_IOC_WAIT_DONE` expires without a toggle on `NPU_DONE_TOGGLE` (`0x0_1
 wait_done timeout seq=<S> (cl<C> hc<H>): toggle=0x... prev=0x... istatus=0x... imask=0x... clk_top=0x... clk_sub=0x... cl_irq=[0x...,0x...] core_st=0x... core_ctl=0x...
 ```
 
-### Reading the Diagnostic Fields
+### Reading the diagnostic fields
 
 | Field | Healthy value while running/done | Fault indication |
 | --- | --- | --- |
@@ -20,7 +20,7 @@ wait_done timeout seq=<S> (cl<C> hc<H>): toggle=0x... prev=0x... istatus=0x... i
 | `core_st` | Core status at `0x0_1030_0000 + cl*0x1000 + hc*0x100` | Persistent non-idle across `STOP` (`0x02`) and soft-reset (`0x08 -> 0x00`): wedged core compute/DMA pipeline. |
 | `core_ctl` | `0x00` (direct) or `0x80` (CQ) | `0xFFFFFFFF`: PCIe link dropped or device offline. |
 
-### Hang Classes and Recovery Ladder
+### Hang classes and recovery ladder
 
 1. Missed IRQ (recoverable in-place): `toggle ^ prev` already has bit `seq` set. `aries_core_wait_done()` detects this after timeout, completes the wait, and logs `recovered via toggle poll`. Inspect MSI/MSI-X allocation (`msi_vectors=1` fallback if interrupt remapping dropped vectors).
 2. Soft hang (recoverable on release/close): on `ARIES_IOC_UNLOCK_CORES` or FD close, `stop_and_quiesce_cores()` writes `0x02` (`STOP`) to the core (and all 4 local cores when `seq` is `0` or `5`), samples all 12 `CORE_DBG_DEP` counters (`DBG_CFG = 0x0` and `0x2`) across `20 ms` (up to two attempts), clears `CLUSTER_IRQ`, and pulses soft-reset (`0x08 -> readback -> 1 us -> 0x00 -> readback`).
@@ -50,7 +50,7 @@ dmesg | grep -E "aries_open|aries0" | tail -n 15
 
 4. DMA quarantine failure (requires cold power cycle): if `dmesg` prints `DMA ch<N> failed to quiesce ...; bus mastering disabled`, followed on remove by `post-quarantine pci_reset_function_locked failed; quarantined mappings will be leaked` or `skipping DMA graveyard drain without verified PCI function reset`, leave the device unbound and cold power-cycle the host. Reloading `aries_open.ko` does not clear unconfirmed DMA quarantine.
 
-## Common Errno Reference
+## Common errno reference
 
 | Errno | Trigger in `aries_open.ko` | Resolution |
 | --- | --- | --- |
@@ -63,7 +63,7 @@ dmesg | grep -E "aries_open|aries0" | tail -n 15
 | `-ENODEV` | Removing, PCI channel offline (`AER` / hotplug), or BAR MMIO read returned `0xFFFFFFFF` | Check `dmesg` for PCIe AER / link-down and card seating |
 | `-ETIMEDOUT` | Core `WAIT_DONE` or DMA poll/IRQ exceeded deadline | Inspect `dmesg` `wait_done timeout` or `DMA IRQ timeout` and apply the hang ladder |
 
-## Host Prerequisites Checklist
+## Host prerequisites checklist
 
 - IOMMU strict mode: `/sys/bus/pci/devices/<BDF>/iommu_group/type` must read `DMA`, with only the MLA100 function in the group.
 - Locked memory limit: `ulimit -l` must cover the `<= 64 MiB` staging buffer plus pre-pinned I/O pools (`>= 256 MiB` for large models).

@@ -1,8 +1,8 @@
-# Device Interface: Ioctls, Sysfs, hwmon, and udev
+# Device interface: ioctls, sysfs, hwmon, and udev
 
 Userspace ABI and host OS interfaces in `aries_open.ko` (`uapi/aries_open_uapi.h`, `aries_cdev.c`, `aries_core.c`, `aries_hwmon.c`, `aries_pci.c`, `aries_main.c`, `60-aries-open.rules`).
 
-## Character Device Lifecycle (`/dev/aries<N>`)
+## Character device lifecycle (`/dev/aries<N>`)
 
 Each probed PCI function registers `/dev/aries<N>` (`major` via `alloc_chrdev_region`, IDA minor `0..255`, mode `0660`).
 
@@ -10,7 +10,7 @@ Each probed PCI function registers `/dev/aries<N>` (`major` via `alloc_chrdev_re
 - Monitor open (`open("/dev/aries0", O_RDONLY | O_SYNC)`): sets `monitor_mode = true`, increments `ref_count.monitor` without waking clocks, allows read-only telemetry/info/snapshot ioctls and 32-bit BAR reads, and rejects mutating ioctls (`-ENOTTY`), writes (`-EACCES`), and `mmap` (`-EACCES`).
 - Active close (`aries_cdev_release`): releases snapshots, stops and releases owned cores, frees per-FD DDR allocations, unpins per-FD DMA contexts, and when `active_fds == 0` and `active_mmaps == 0`, restores zero-fan mode and gates clocks (`CLK_GATE_TOP = 0x1`, `CLK_GATE_SUB = 0xC`).
 
-## Standard Ioctl ABI (`ARIES_IOC_*`)
+## Standard ioctl ABI (`ARIES_IOC_*`)
 
 Magic byte is `'A'` (`0x41`). Struct sizes are enforced by `BUILD_BUG_ON` in `aries_cdev_init_state()`.
 
@@ -44,7 +44,7 @@ Magic byte is `'A'` (`0x41`). Struct sizes are enforced by `BUILD_BUG_ON` in `ar
 | `43` | `ARIES_IOC_DMA_FREE` | `_IOW` `aries_dma_memory` (32 B) | Rejected | Unpin and release persistent user DMA buffer |
 | `44` | `ARIES_IOC_DMA_TRANSACTION` | `_IOW` `aries_dma_job` (40 B) | Rejected | Submit SG-DMA transfer against registered user buffer |
 
-## `FAST_ABI v1` Extensions (`0x80..0x82`)
+## `FAST_ABI v1` extensions (`0x80..0x82`)
 
 Private `0x80+` extensions keeping standard ioctl clients binary-compatible.
 
@@ -64,7 +64,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 | `3` | `ARIES_OPEN_FEAT_MSIX_MULTI` | 32-vector MSI/MSI-X active (`irq_vectors >= 32`) |
 | `4` | `ARIES_OPEN_FEAT_HOTPLUG_SAFE` | Surprise-removal and PCIe error handlers active |
 
-## Core Sequence Mapping and Interrupts
+## Core sequence mapping and interrupts
 
 `cores[10]` maps flat sequence indices to `(cluster, hw_core)`:
 
@@ -80,7 +80,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 - `ARIES_LOCK_CORE_ALL`: requires all 10 bits, grants both clusters atomically.
 - Completion IRQs: `ARIES_IMASK_HOST_ACTIVE` enables DMA done (`bits 3:0`), DMA error (`bits 11:8`), and NPU done (`bit 24`). In 32-vector MSI/MSI-X mode, vectors `0..3` and `8..11` handle DMA directly and vector `24` wakes the threaded NPU handler; 1-vector mode dispatches all sources on vector `0`. `aries_core_irq_notify()` XORs `NPU_DONE_TOGGLE` (`0x0_1030_207C`) against `npu_done_prev`.
 
-## Linux `hwmon` Sensors and PMIC Decoders
+## Linux `hwmon` sensors and PMIC decoders
 
 `aries_hwmon.c` registers `aries_open` under `/sys/bus/pci/devices/<BDF>/hwmon/hwmon<N>/`.
 
@@ -92,7 +92,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 | `power1_input`, `power2_input` | `total`, `extra` | microwatts | PMIC decoder (`ARIES_PWR_MW * 1000`) |
 | `pwm1` | - | `0..255` | `clamp(fan_duty_pct * 255 / 100, 0, 255)` |
 
-### Supported PMIC / Regulator Encodings
+### Supported PMIC / regulator encodings
 
 `aries_tel_power()` reads `POWER_TOTAL_{0,1}` or `POWER_EXTRA_{0,1}` `(power_raw, voltage_raw, current_raw, mfg_id)` and decodes six regulator IDs on firmware `>= 1.1`:
 
@@ -107,7 +107,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 
 `fw_is_pre_1_2_4()` inspects `FW_VERSION` (`major << 16 | minor`) and `FW_CRC` (`0xCCCCxxxx` patch). Firmware `1.2.4+` (`1.2.5`, `1.2.8`) reads all four temperatures, `temp_misc`, `fan_enabled`, `throttle_level`, `chip_id`, and `pmic_extra` via `MON_STATUS`, `MON_STATUS2`, and `MON_CONTROL2`.
 
-## Sysfs Hierarchy
+## Sysfs hierarchy
 
 Read-only (`0444`) attributes under `/sys/class/aries/aries<N>/`:
 
@@ -123,7 +123,7 @@ Read-only (`0444`) attributes under `/sys/class/aries/aries<N>/`:
 | `npus/cluster_<0..1>/core_<8,0..3>/state` | `0` = idle, `1` = running, `2` = done |
 | `npus/cluster_<0..1>/core_<8,0..3>/nr_infers` | Monotonic inference counter for that slot |
 
-## Module Parameters and udev Permissions
+## Module parameters and udev permissions
 
 Module parameters under `/sys/module/aries_open/parameters/`:
 
