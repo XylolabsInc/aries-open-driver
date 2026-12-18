@@ -1,20 +1,23 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only
+     Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc. -->
+
 # Device interface: ioctls, sysfs, hwmon, and udev
 
 Userspace ABI and host OS interfaces in `aries_open.ko` (`uapi/aries_open_uapi.h`, `aries_cdev.c`, `aries_core.c`, `aries_hwmon.c`, `aries_pci.c`, `aries_main.c`, `60-aries-open.rules`).
 
 ## Character device lifecycle (`/dev/aries<N>`)
 
-Each probed PCI function registers `/dev/aries<N>` (`major` via `alloc_chrdev_region`, IDA minor `0..255`, mode `0660`).
+Each probed PCI function registers `/dev/aries<N>` (`alloc_chrdev_region`, IDA minor `0..255`, mode `0660`):
 
-- Active open (`open("/dev/aries0", O_RDWR)`): allocates per-FD `ddr_allocs` and `dma_ctxs` rhashtables, registers TGID in `proc_table`, and increments `active_fds`. On `0 -> 1` (with `active_mmaps == 0`), clears idle gating by writing `0x0` to `CLK_GATE_SUB` (`0x0_1030_2018`) and `CLK_GATE_TOP` (`0x0_1030_2014`), polls `CLOCK_NPU` up to `20 ms` for PLL ramp (`> 100 MHz`), and disables zero-fan mode.
-- Monitor open (`open("/dev/aries0", O_RDONLY | O_SYNC)`): sets `monitor_mode = true`, increments `ref_count.monitor` without waking clocks, allows read-only telemetry/info/snapshot ioctls and 32-bit BAR reads, and rejects mutating ioctls (`-ENOTTY`), writes (`-EACCES`), and `mmap` (`-EACCES`).
+- Active open (`O_RDWR`): allocates per-FD `ddr_allocs` and `dma_ctxs` rhashtables, registers TGID in `proc_table`, and increments `active_fds`. On `0 -> 1` (with `active_mmaps == 0`), clears clock gating (`CLK_GATE_SUB = 0x0`, `CLK_GATE_TOP = 0x0`), polls `CLOCK_NPU` up to `20 ms` for PLL ramp (`> 100 MHz`), and disables zero-fan mode.
+- Monitor open (`O_RDONLY | O_SYNC`): sets `monitor_mode = true` and increments `ref_count.monitor` without waking clocks. Allows read-only telemetry/info/snapshot ioctls and 32-bit BAR reads; rejects mutating ioctls (`-ENOTTY`), writes (`-EACCES`), and `mmap` (`-EACCES`).
 - Active close (`aries_cdev_release`): releases snapshots, stops and releases owned cores, frees per-FD DDR allocations, unpins per-FD DMA contexts, and when `active_fds == 0` and `active_mmaps == 0`, restores zero-fan mode and gates clocks (`CLK_GATE_TOP = 0x1`, `CLK_GATE_SUB = 0xC`).
 
 ## Standard ioctl ABI (`ARIES_IOC_*`)
 
-Magic byte is `'A'` (`0x41`). Struct sizes are enforced by `BUILD_BUG_ON` in `aries_cdev_init_state()`.
+Magic byte `'A'` (`0x41`); struct sizes are enforced by `BUILD_BUG_ON` in `aries_cdev_init_state()`.
 
-| Nr | Macro | Direction / Payload (LP64 bytes) | Monitor FD | Semantics |
+| Nr | Macro | Direction / payload (LP64 bytes) | Monitor FD | Semantics |
 | ---: | --- | --- | --- | --- |
 | `0` | `ARIES_IOC_RESET` | `_IO` | Rejected | Returns `-ENOTTY` (unimplemented legacy stub) |
 | `1` | `ARIES_IOC_DRIVER_INFO` | `_IOR` `struct aries_driver_info` (128 B) | Allowed | PCIe VID/DID/link/slot, FW patch, driver version `1.15.0 rev 1`, git commit ID, FD refcounts |
@@ -46,39 +49,27 @@ Magic byte is `'A'` (`0x41`). Struct sizes are enforced by `BUILD_BUG_ON` in `ar
 
 ## `FAST_ABI v1` extensions (`0x80..0x82`)
 
-Private `0x80+` extensions keeping standard ioctl clients binary-compatible.
+Private `0x80+` extensions keeping standard ioctl clients binary-compatible:
 
 | Nr | Macro | Payload (LP64 bytes) | Purpose |
 | ---: | --- | --- | --- |
-| `0x80` | `ARIES_OPEN_IOC_FAST_INFO` | `_IOR` `struct aries_open_fast_info` (72 B) | Reports `abi_version` (`1`), `poll_dma_threshold`, `feature_flags`, `msi_vectors`, `ddr_banks`, `ddr_total_bytes`, `ddr_free_bytes`, `active_fds`, `monitor_fds`, `hwmon_registered`, and `max_dma_bytes` (offset 52) |
-| `0x81` | `ARIES_OPEN_IOC_DMA_POLL` | `_IOW` `struct aries_open_dma_poll_job` (40 B) | Submits DMA with `poll_timeout_us` (clamped `<= 100,000 us`) and `ARIES_OPEN_DMA_FORCE_POLL` / `ARIES_OPEN_DMA_FORCE_IRQ` |
+| `0x80` | `ARIES_OPEN_IOC_FAST_INFO` | `_IOR` `struct aries_open_fast_info` (72 B) | Reports `abi_version` (`1`), `poll_dma_threshold`, `feature_flags`, `msi_vectors`, `ddr_banks`, `ddr_total_bytes`, `ddr_free_bytes`, `active_fds`, `monitor_fds`, `hwmon_registered`, `max_dma_bytes` (offset 52) |
+| `0x81` | `ARIES_OPEN_IOC_DMA_POLL` | `_IOW` `struct aries_open_dma_poll_job` (40 B) | DMA with `poll_timeout_us` (clamped `<= 100,000 us`) and `ARIES_OPEN_DMA_FORCE_POLL` / `ARIES_OPEN_DMA_FORCE_IRQ` |
 | `0x82` | `ARIES_OPEN_IOC_SUBMIT_BATCH` | `_IOWR` `struct aries_open_cq_batch` (528 B) | Submits up to `32` `struct aries_open_cq_op` entries (`core_mask`, `cq_value`, `ARIES_OPEN_OP_USE_CQ`, `ARIES_OPEN_OP_WAIT_DONE`, `timeout_ms`) |
 
-Feature bits in `aries_open_fast_info.feature_flags`:
-
-| Bit | Constant | Meaning |
-| ---: | --- | --- |
-| `0` | `ARIES_OPEN_FEAT_POLLED_DMA` | Polled DMA fast path compiled in |
-| `1` | `ARIES_OPEN_FEAT_BATCH_CQ` | Batched CQ submission ioctl available |
-| `2` | `ARIES_OPEN_FEAT_HWMON` | Linux `hwmon` device registered |
-| `3` | `ARIES_OPEN_FEAT_MSIX_MULTI` | 32-vector MSI/MSI-X active (`irq_vectors >= 32`) |
-| `4` | `ARIES_OPEN_FEAT_HOTPLUG_SAFE` | Surprise-removal and PCIe error handlers active |
+Feature bits in `aries_open_fast_info.feature_flags`: `0` = `ARIES_OPEN_FEAT_POLLED_DMA`, `1` = `ARIES_OPEN_FEAT_BATCH_CQ`, `2` = `ARIES_OPEN_FEAT_HWMON`, `3` = `ARIES_OPEN_FEAT_MSIX_MULTI` (`irq_vectors >= 32`), `4` = `ARIES_OPEN_FEAT_HOTPLUG_SAFE`.
 
 ## Core sequence mapping and interrupts
-
-`cores[10]` maps flat sequence indices to `(cluster, hw_core)`:
 
 | Flat `seq` | Cluster | Hardware `hw_core` | Role | Sysfs path |
 | ---: | ---: | ---: | --- | --- |
 | `0` | `0` | `8` | Cluster 0 global coordinator | `npus/cluster_0/core_8` |
-| `1..4` | `0` | `0..3` | Cluster 0 local compute cores `0..3` | `npus/cluster_0/core_0..3` |
+| `1..4` | `0` | `0..3` | Cluster 0 local cores `0..3` | `npus/cluster_0/core_0..3` |
 | `5` | `1` | `8` | Cluster 1 global coordinator | `npus/cluster_1/core_8` |
-| `6..9` | `1` | `0..3` | Cluster 1 local compute cores `0..3` | `npus/cluster_1/core_0..3` |
+| `6..9` | `1` | `0..3` | Cluster 1 local cores `0..3` | `npus/cluster_1/core_0..3` |
 
-- `ARIES_LOCK_CORE_SINGLE`: selects local cores (`1..4`, `6..9`), grants one free core in FIFO waiter order.
-- `ARIES_LOCK_CORE_CLUSTER`: requires the cluster global bit plus all 4 local bits (`{0..4}` and/or `{5..9}`), grants one free cluster atomically.
-- `ARIES_LOCK_CORE_ALL`: requires all 10 bits, grants both clusters atomically.
-- Completion IRQs: `ARIES_IMASK_HOST_ACTIVE` enables DMA done (`bits 3:0`), DMA error (`bits 11:8`), and NPU done (`bit 24`). In 32-vector MSI/MSI-X mode, vectors `0..3` and `8..11` handle DMA directly and vector `24` wakes the threaded NPU handler; 1-vector mode dispatches all sources on vector `0`. `aries_core_irq_notify()` XORs `NPU_DONE_TOGGLE` (`0x0_1030_207C`) against `npu_done_prev`.
+- Core leases: `ARIES_LOCK_CORE_SINGLE` grants one free local core (`1..4`, `6..9`) in FIFO waiter order; `ARIES_LOCK_CORE_CLUSTER` grants one free cluster (`{0..4}` or `{5..9}`) atomically; `ARIES_LOCK_CORE_ALL` grants all 10 bits atomically.
+- Interrupts: `ARIES_IMASK_HOST_ACTIVE` enables DMA done (`bits 3:0`), DMA error (`bits 11:8`), and NPU done (`bit 24`). In 32-vector MSI/MSI-X mode, vectors `0..3` and `8..11` handle DMA directly and vector `24` wakes the threaded NPU handler; 1-vector mode multiplexes on vector `0`. `aries_core_irq_notify()` XORs `NPU_DONE_TOGGLE` (`0x0_1030_207C`) against `npu_done_prev`.
 
 ## Linux `hwmon` sensors and PMIC decoders
 
@@ -94,7 +85,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 
 ### Supported PMIC / regulator encodings
 
-`aries_tel_power()` reads `POWER_TOTAL_{0,1}` or `POWER_EXTRA_{0,1}` `(power_raw, voltage_raw, current_raw, mfg_id)` and decodes six regulator IDs on firmware `>= 1.1`:
+`aries_tel_power()` reads `POWER_TOTAL_{0,1}` or `POWER_EXTRA_{0,1}` `(power_raw, voltage_raw, current_raw, mfg_id)` on firmware `>= 1.1`:
 
 | `mfg_id` | Regulator | Power (`mW`) | Voltage (`mV`) | Current (`mA`) |
 | --- | --- | --- | --- | --- |
@@ -105,7 +96,7 @@ Feature bits in `aries_open_fast_info.feature_flags`:
 | `0x49D2` | ISL68220 | `(voltage_raw * current_raw) / 10` | `voltage_raw` | `current_raw * 100` |
 | `0x546E` | TPS546E25 | `(voltage_raw * ma_linear11) / 1000` | `voltage_raw` | Signed 11-bit mantissa + 5-bit exponent (`Linear11`) |
 
-`fw_is_pre_1_2_4()` inspects `FW_VERSION` (`major << 16 | minor`) and `FW_CRC` (`0xCCCCxxxx` patch). Firmware `1.2.4+` (`1.2.5`, `1.2.8`) reads all four temperatures, `temp_misc`, `fan_enabled`, `throttle_level`, `chip_id`, and `pmic_extra` via `MON_STATUS`, `MON_STATUS2`, and `MON_CONTROL2`.
+`fw_is_pre_1_2_4()` inspects `FW_VERSION` (`major << 16 | minor`) and `FW_CRC` (`0xCCCCxxxx` patch). Firmware `1.2.4+` (`1.2.5`, `1.2.8`) exposes all four temperatures, `temp_misc`, `fan_enabled`, `throttle_level`, `chip_id`, and `pmic_extra` via `MON_STATUS`, `MON_STATUS2`, and `MON_CONTROL2`.
 
 ## Sysfs hierarchy
 
@@ -125,9 +116,9 @@ Read-only (`0444`) attributes under `/sys/class/aries/aries<N>/`:
 
 ## Module parameters and udev permissions
 
-Module parameters under `/sys/module/aries_open/parameters/`:
+Parameters under `/sys/module/aries_open/parameters/`:
 
-| Parameter | Mode | Default | Range / Behavior |
+| Parameter | Mode | Default | Range / behavior |
 | --- | --- | ---: | --- |
 | `poll_dma_threshold` | `0644` | `65536` | Polled DMA threshold in bytes (`0` disables polling) |
 | `msi_vectors` | `0444` | `32` | Requested MSI/MSI-X count (`1..32`; `2..31` falls back to `1`) |
