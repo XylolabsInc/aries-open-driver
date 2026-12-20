@@ -10,6 +10,13 @@
 
 <h1 align="center">aries-open-driver</h1>
 
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--only-555555" alt="GPL-2.0-only license"></a>
+  <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
+  <a href="https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
+  <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+</p>
+
 Linux PCIe driver for the Mobilint ARIES (MLA100). Load the kernel module after [installing it with DKMS](#build-and-dkms-install).
 
 ```sh
