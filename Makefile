@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
-# Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
+# Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD  := $(shell pwd)
@@ -19,6 +19,7 @@ ifneq ($(wildcard $(MOD_DIR)/.git),)
 	endif
 endif
 
+ifeq ($(KERNELRELEASE),)
 all: modules
 
 modules:
@@ -27,7 +28,17 @@ modules:
 modules_install:
 	$(MAKE) -C $(KDIR) M=$(PWD) modules_install
 
+install:
+	sudo ./install.sh
+
+uninstall:
+	sudo ./install.sh --uninstall
+
+status:
+	./install.sh --status
+
 clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 
-.PHONY: all modules modules_install clean
+.PHONY: all modules modules_install install uninstall status clean
+endif
