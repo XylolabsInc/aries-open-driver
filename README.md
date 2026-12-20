@@ -10,11 +10,13 @@
 
 <h1 align="center">aries-open-driver</h1>
 
-<p align="center"><b>Open-source Linux PCIe kernel driver for Mobilint ARIES (MLA100) NPUs</b></p>
+Linux PCIe driver for the Mobilint ARIES (MLA100). Load the kernel module after [installing it with DKMS](#build-and-dkms-install).
 
-<p align="center"><a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md">Docs</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/memory-map-and-dma.md">Memory map &amp; DMA</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/device-interface.md">Device interface</a> · <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md">Troubleshooting</a> · <a href="https://github.com/XylolabsInc/aries-open-suite">Suite</a></p>
+```sh
+sudo modprobe aries_open
+```
 
-Linux PCIe kernel module (`aries_open.ko`) for Mobilint ARIES / MLA100 (`0x209F:0x0000`) on Linux 5.15 through 7.0. Pairs with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime), [aries-open-compiler](https://github.com/XylolabsInc/aries-open-compiler), and [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite).
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038) · [Xylolabs](https://xylolabs.com)
 
 ## Capabilities
 
