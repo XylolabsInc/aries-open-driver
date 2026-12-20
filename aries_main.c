@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
  */
 
 #include <linux/idr.h>
@@ -64,7 +64,7 @@ static void aries_device_release(struct device *dev)
 	struct pci_dev *pdev = adev->pdev;
 	int minor = adev->index;
 
-	if (!atomic_read(&adev->dma_quarantined) || adev->dma_reset_verified) {
+	if (!aries_dma_must_hold(adev)) {
 		aries_dma_drain_graveyard(adev);
 	} else {
 		dev_err(&pdev->dev,
@@ -230,13 +230,27 @@ static pci_ers_result_t aries_err_detected(struct pci_dev *pdev, pci_channel_sta
 static pci_ers_result_t aries_slot_reset(struct pci_dev *pdev)
 {
 	struct aries_open_dev *adev = pci_get_drvdata(pdev);
+	int c;
 
+	if (adev) {
+		/* Let each submit woken by error_detected finish its stop decision. */
+		for (c = 0; c < ARIES_DMA_CHAN_MAX; c++) {
+			mutex_lock(&adev->dma_chans[c].lock);
+			mutex_unlock(&adev->dma_chans[c].lock);
+		}
+		if (aries_dma_must_hold(adev))
+			return PCI_ERS_RESULT_DISCONNECT;
+	}
 	if (pci_enable_device(pdev))
 		return PCI_ERS_RESULT_DISCONNECT;
 	if (adev)
 		adev->pci_enabled = true;
 	pci_restore_state(pdev);
 	pci_set_master(pdev);
+	if (adev && aries_dma_must_hold(adev)) {
+		pci_clear_master(pdev);
+		return PCI_ERS_RESULT_DISCONNECT;
+	}
 	return PCI_ERS_RESULT_RECOVERED;
 }
 
@@ -246,7 +260,6 @@ static void aries_err_resume(struct pci_dev *pdev)
 
 	if (adev) {
 		atomic_set(&adev->removing, 0);
-		atomic_set(&adev->dma_dead, 0);
 		aries_pci_hw_resume(adev);
 		aries_core_wake_all(adev);
 		aries_dma_wake_all(adev);

@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
  */
 
 #ifndef _ARIES_OPEN_H_
@@ -210,7 +210,6 @@ struct aries_dma_ctx {
 	struct kref refcount;
 	enum dma_data_direction dir;
 	atomic_t busy;
-	bool quarantined;
 	struct rcu_head rcu;
 };
 
@@ -246,10 +245,12 @@ struct aries_ddr_alloc_blk {
 	struct rhash_head node;
 	struct aries_ddr_bank *bank;
 	struct aries_ddr_free_blk *spare_fblk;
+	struct list_head graveyard_node;
 };
 
 struct aries_ddr_mgr {
 	struct mutex lock;
+	struct list_head graveyard;
 	struct aries_ddr_bank banks[ARIES_MAX_DDR_BANKS];
 	int num_banks;
 	atomic64_t next_id;
@@ -384,6 +385,12 @@ struct aries_open_dev {
 	bool proc_ht_init;
 	int proc_count;
 };
+
+static inline bool aries_dma_must_hold(struct aries_open_dev *adev)
+{
+	return (atomic_read(&adev->dma_dead) || atomic_read(&adev->dma_quarantined)) &&
+	       !READ_ONCE(adev->dma_reset_verified);
+}
 
 /* Module parameters (aries_main.c) */
 extern unsigned int aries_poll_dma_threshold;

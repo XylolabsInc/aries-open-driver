@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
  */
 
 #include <linux/bits.h>
@@ -1059,10 +1059,10 @@ void aries_pci_hw_cleanup(struct aries_open_dev *adev)
 	 * If any DMA mapping was quarantined because a channel refused to quiesce,
 	 * only allow graveyard release after a confirmed PCI function reset.
 	 */
-	if (atomic_read(&adev->dma_quarantined) && aries_open_pci_online(pdev) &&
+	if (aries_dma_must_hold(adev) && aries_open_pci_online(pdev) &&
 	    !pci_dev_is_disconnected(pdev)) {
 		if (pci_reset_function_locked(pdev) == 0)
-			adev->dma_reset_verified = true;
+			WRITE_ONCE(adev->dma_reset_verified, true);
 		else
 			dev_err(&pdev->dev,
 				"post-quarantine pci_reset_function_locked failed; quarantined mappings will be leaked\n");

@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
  *
  * Dual red-black tree free-list allocator (by address for O(log N) coalescing
  * and fixed-address requests; by size for best-fit allocation) with per-FD
@@ -143,6 +143,7 @@ int aries_mm_init(struct aries_open_dev *adev)
 	int banks, i;
 
 	mutex_init(&adev->ddr.lock);
+	INIT_LIST_HEAD(&adev->ddr.graveyard);
 	atomic64_set(&adev->ddr.next_id, 0);
 	banks = (1 << (adev->info.card.dram_type + 1)) / 4;
 	if (banks <= 0)
@@ -180,12 +181,19 @@ int aries_mm_init(struct aries_open_dev *adev)
 
 void aries_mm_destroy(struct aries_open_dev *adev)
 {
+	struct aries_ddr_alloc_blk *ablk, *tmp;
 	int i;
 
 	if (adev->ddr.num_banks == 0)
 		return;
 
 	mutex_lock(&adev->ddr.lock);
+	/* The free trees are about to go away. Discard only the held metadata. */
+	list_for_each_entry_safe(ablk, tmp, &adev->ddr.graveyard, graveyard_node) {
+		list_del(&ablk->graveyard_node);
+		kfree(ablk->spare_fblk);
+		kfree(ablk);
+	}
 	for (i = 0; i < adev->ddr.num_banks; i++) {
 		struct aries_ddr_bank *bank = &adev->ddr.banks[i];
 		struct rb_node *rb = rb_first(&bank->addr_tree.root);
@@ -309,6 +317,10 @@ int aries_mm_alloc(struct aries_open_dev *adev, struct aries_open_file *afp, ari
 	ret = mutex_lock_interruptible(&adev->ddr.lock);
 	if (ret < 0)
 		return ret;
+	if (unlikely(aries_dma_must_hold(adev))) {
+		ret = -EIO;
+		goto out_unlock;
+	}
 
 	for (idx = 0; idx < adev->ddr.num_banks; idx++) {
 		struct aries_ddr_bank *bank = &adev->ddr.banks[idx];
@@ -453,6 +465,11 @@ int aries_mm_free(struct aries_open_dev *adev, struct aries_open_file *afp, u64 
 		mutex_unlock(&adev->ddr.lock);
 		return -ENOENT;
 	}
+	/* Keep ownership until fd release, including allocation rollback. */
+	if (unlikely(aries_dma_must_hold(adev))) {
+		mutex_unlock(&adev->ddr.lock);
+		return -EIO;
+	}
 
 	rhashtable_remove_fast(&afp->ddr_allocs, &ablk->node, aries_ddr_rht_params);
 	ddr_release_block_locked(adev, afp, ablk);
@@ -468,6 +485,12 @@ static void ddr_free_cb(void *ptr, void *arg)
 	struct aries_ddr_alloc_blk *ablk = ptr;
 	struct aries_open_file *afp = arg;
 
+	if (unlikely(aries_dma_must_hold(afp->adev))) {
+		if (afp->proc)
+			atomic64_sub((s64)ablk->size, &afp->proc->mem_used);
+		list_add_tail(&ablk->graveyard_node, &afp->adev->ddr.graveyard);
+		return;
+	}
 	ddr_release_block_locked(afp->adev, afp, ablk);
 	kfree(ablk->spare_fblk);
 	kfree(ablk);

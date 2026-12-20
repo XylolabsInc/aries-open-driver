@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-16.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
  */
 
 #include <linux/delay.h>
@@ -537,7 +537,7 @@ static unsigned long dma_irq_timeout_jiffies(size_t size)
 
 static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_addr_t dst_addr,
 			  u32 xfer_len, enum dma_data_direction dir, bool sg_mode,
-			  bool use_poll, u32 poll_timeout_us, bool *stop_failed_out)
+			  bool use_poll, u32 poll_timeout_us)
 {
 	enum aries_dma_chan chan;
 	u32 ctrl, st;
@@ -545,8 +545,6 @@ static ssize_t dma_submit(struct aries_open_dev *adev, dma_addr_t src_addr, dma_
 	int stop_rc;
 	bool completed = false;
 	static atomic_t r1_probe_logged = ATOMIC_INIT(0);
-
-	*stop_failed_out = false;
 
 	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
 		return -ENODEV;
@@ -727,7 +725,6 @@ out_stop:
 		u32 cur_st = aries_dreg_read(adev, chan, ARIES_DREG_STATUS);
 
 		dma_mark_dead(adev, chan, cur_st);
-		*stop_failed_out = true;
 		ret = (stop_rc == -ENODEV) ? -ENODEV : -EIO;
 	}
 
@@ -741,7 +738,7 @@ static void dma_ctx_release(struct kref *ref)
 	struct aries_dma_ctx *ctx = container_of(ref, struct aries_dma_ctx, refcount);
 
 	release_pin_quota(ctx->owner, ctx->adev, ctx->byte_size);
-	if (ctx->quarantined)
+	if (unlikely(aries_dma_must_hold(ctx->adev)))
 		quarantine_mapping(ctx->adev, &ctx->map);
 	else
 		unmap_user_sg(&ctx->map);
@@ -754,6 +751,8 @@ int aries_dma_alloc_user(struct aries_open_file *afp, const aries_dma_memory *re
 	enum dma_data_direction dir = (enum dma_data_direction)req->direction;
 	int ret;
 
+	if (unlikely(aries_dma_must_hold(afp->adev)))
+		return -EIO;
 	ret = reserve_pin_quota(afp, req->byte_size);
 	if (ret < 0)
 		return ret;
@@ -778,7 +777,6 @@ int aries_dma_alloc_user(struct aries_open_file *afp, const aries_dma_memory *re
 	ctx->byte_size = req->byte_size;
 	ctx->dir = dir;
 	atomic_set(&ctx->busy, 0);
-	ctx->quarantined = false;
 	kref_init(&ctx->refcount);
 
 	ret = rhashtable_lookup_insert_fast(&afp->dma_ctxs, &ctx->node, aries_dma_rht_params);
@@ -796,18 +794,15 @@ int aries_dma_free_user(struct aries_open_file *afp, const aries_dma_memory *req
 
 	rcu_read_lock();
 	ctx = rhashtable_lookup_fast(&afp->dma_ctxs, &req->user_ptr, aries_dma_rht_params);
-	if (!ctx) {
-		rcu_read_unlock();
-		return -EINVAL;
-	}
-	ret = rhashtable_remove_fast(&afp->dma_ctxs, &ctx->node, aries_dma_rht_params);
+	ret = -EINVAL;
+	if (ctx && !rhashtable_remove_fast(&afp->dma_ctxs, &ctx->node, aries_dma_rht_params))
+		ret = 0;
 	rcu_read_unlock();
 
-	if (ret)
-		return -EINVAL;
-
-	kref_put(&ctx->refcount, dma_ctx_release);
-	return 0;
+	/* A job that still owns a reference can yet fail to stop. */
+	if (!ret && !kref_put(&ctx->refcount, dma_ctx_release))
+		ret = -EBUSY;
+	return aries_dma_must_hold(afp->adev) ? -EIO : ret;
 }
 
 static void dma_ctx_free_cb(void *ptr, void *arg)
@@ -835,7 +830,6 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 	struct aries_sg_mapping *map;
 	struct aries_sg_mapping tmp_map;
 	bool used_tmp = false;
-	bool stop_failed = false;
 	enum dma_data_direction dir = (enum dma_data_direction)job->direction;
 	enum dma_data_direction sync_dir;
 	bool use_poll;
@@ -863,7 +857,8 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 		return -EBUSY;
 	}
 
-	if (ctx->quarantined) {
+	/* The previous job may have failed while we acquired the context. */
+	if (unlikely(aries_dma_must_hold(adev))) {
 		ret = -EIO;
 		goto out_put;
 	}
@@ -910,24 +905,24 @@ int aries_dma_exec_job(struct aries_open_file *afp, const aries_dma_job *job,
 	if (dir == DMA_FROM_DEVICE) {
 		ret = dma_submit(adev, (dma_addr_t)job->phy_addr, map->first_desc_daddr,
 				 (u32)map->mapped_bytes, dir, true, use_poll,
-				 poll_timeout_us, &stop_failed);
+				 poll_timeout_us);
 	} else {
 		ret = dma_submit(adev, map->first_desc_daddr, (dma_addr_t)job->phy_addr,
 				 (u32)map->mapped_bytes, dir, true, use_poll,
-				 poll_timeout_us, &stop_failed);
+				 poll_timeout_us);
 	}
-	if (!stop_failed)
-		dma_sync_sg_for_cpu(&adev->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, sync_dir);
 
-	if (used_tmp) {
+	if (used_tmp)
 		release_pin_quota(afp, adev, job->byte_size);
-		if (stop_failed)
+	if (unlikely(aries_dma_must_hold(adev))) {
+		if (used_tmp)
 			quarantine_mapping(adev, &tmp_map);
-		else
+		if (ret >= 0)
+			ret = -EIO;
+	} else {
+		dma_sync_sg_for_cpu(&adev->pdev->dev, map->sgt.sgl, (int)map->sgt.nents, sync_dir);
+		if (used_tmp)
 			unmap_user_sg(&tmp_map);
-	} else if (stop_failed) {
-		atomic_set(&adev->dma_quarantined, 1);
-		ctx->quarantined = true;
 	}
 
 out_put:
@@ -942,7 +937,6 @@ ssize_t aries_dma_direct_rw(struct aries_open_file *afp, char __user *buf, size_
 	struct aries_open_dev *adev = afp->adev;
 	struct aries_sg_mapping map;
 	bool use_poll;
-	bool stop_failed = false;
 	ssize_t ret;
 
 	if (atomic_read(&adev->removing) || !aries_open_pci_online(adev->pdev))
@@ -969,15 +963,17 @@ ssize_t aries_dma_direct_rw(struct aries_open_file *afp, char __user *buf, size_
 	if (dir == DMA_FROM_DEVICE)
 		ret = dma_submit(adev, (dma_addr_t)off, map.first_desc_daddr,
 				 (u32)map.mapped_bytes, dir, true, use_poll,
-				 ARIES_DMA_DEFAULT_POLL_US, &stop_failed);
+				 ARIES_DMA_DEFAULT_POLL_US);
 	else
 		ret = dma_submit(adev, map.first_desc_daddr, (dma_addr_t)off,
 				 (u32)map.mapped_bytes, dir, true, use_poll,
-				 ARIES_DMA_DEFAULT_POLL_US, &stop_failed);
+				 ARIES_DMA_DEFAULT_POLL_US);
 
 	release_pin_quota(afp, adev, (u64)count);
-	if (stop_failed) {
+	if (unlikely(aries_dma_must_hold(adev))) {
 		quarantine_mapping(adev, &map);
+		if (ret >= 0)
+			ret = -EIO;
 	} else {
 		dma_sync_sg_for_cpu(&adev->pdev->dev, map.sgt.sgl, (int)map.sgt.nents, dir);
 		unmap_user_sg(&map);
