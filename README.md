@@ -17,26 +17,48 @@
   <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
-Linux PCIe driver (`aries_open.ko`) for the Mobilint ARIES (MLA100). Install via DKMS, install the udev rule, and load the module in one command:
-
-```sh
-git clone https://github.com/XylolabsInc/aries-open-driver.git && cd aries-open-driver
-sudo ./install.sh
-```
-
-[Hugging Face collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038) · [Xylolabs](https://xylolabs.com)
+The `aries_open` Linux driver connects a Mobilint ARIES (MLA100) card over PCIe.
+Use Linux 5.15 through 7.0 with matching kernel headers, Git, Bash, a C toolchain,
+GNU Make, DKMS, kmod, udev and psmisc (`fuser`). On Secure Boot hosts, set
+`mok_signing_key` and `mok_certificate` in `/etc/dkms/framework.conf` first.
 
 ## Install and start
 
-Requires Linux 5.15 through 7.0 kernel headers, `dkms`, and `make`. Stop any client holding `/dev/aries*` before reinstalling. On Secure Boot hosts, configure `mok_signing_key` and `mok_certificate` in `/etc/dkms/framework.conf`.
+Stop active clients before installing. DKMS builds the module, then the installer
+sets the udev rule and loads `aries_open`. Check for the first card after loading.
 
 ```sh
-sudo ./install.sh                     # DKMS build, install, udev rule, and modprobe aries_open
-./install.sh --status                 # check DKMS, loaded module, /dev/aries*, and hwmon
-sudo usermod -aG render "$USER"       # grant non-root /dev/aries0 access (re-login to apply)
+git clone https://github.com/XylolabsInc/aries-open-driver.git && cd aries-open-driver &&
+sudo ./install.sh &&
+./install.sh --status && test -c /dev/aries0
 ```
 
-For an in-place module build without DKMS, run `make` (or `make KDIR=/lib/modules/<release>/build`). Remove the DKMS installation with `sudo ./install.sh --uninstall`.
+For non-root access, run `sudo usermod -aG render "$USER"` and log in again.
+Use `sudo ./install.sh --uninstall` to remove the driver.
+
+[Hugging Face collection](https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038) · [Xylolabs](https://xylolabs.com)
+
+## Quickstart for agents
+
+From the checkout on Linux, build and inspect the module without root or a card.
+
+```sh
+make modules && test -s aries_open.ko && ./install.sh --status
+```
+
+Exit 0 means the build and status check passed. Stop on any other exit.
+`--status` also exits 0 when no card is present. Use `test -c /dev/aries0`
+to detect the first device node (0 present, 1 absent). The driver has no simulator.
+
+Before reinstalling, check existing nodes with
+[`sudo -n fuser /dev/aries*`](https://man7.org/linux/man-pages/man1/fuser.1.html).
+Stop if you see PIDs or errors. On an idle card, `sudo -n ./install.sh` installs
+and loads the driver without prompting. Unknown installer options exit 2.
+
+Keep the vendor `aries` module off the
+same PCI function. With [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime)
+installed, `aries-rt info && aries-rt selftest` checks the live card.
+See [AGENTS.md](AGENTS.md) for the source layout.
 
 ## Capabilities
 
@@ -52,26 +74,6 @@ For an in-place module build without DKMS, run `make` (or `make KDIR=/lib/module
 | `poll_dma_threshold` | `65536` | Max polled DMA transfer in bytes (`0` forces IRQ mode) |
 | `msi_vectors` | `32` | Requested MSI/MSI-X vectors (`1..32`, falls back to `1`) |
 | `max_dma_bytes` | `268435456` | Max single DMA alloc/transfer in bytes (default 256 MiB, hard cap 1 GiB) |
-
-## Quickstart for Agents
-
-Non-interactive check, build, and install sequence for coding and operations agents (see [AGENTS.md](AGENTS.md) for layout and safety rules):
-
-```sh
-# 1. Read-only health check (no root required)
-./install.sh --status
-fuser /dev/aries* 2>/dev/null || echo "idle"
-
-# 2. Out-of-tree compile check without touching the running kernel module
-make KDIR="/lib/modules/$(uname -r)/build"
-
-# 3. Full DKMS install and load (only when no client holds /dev/aries*)
-sudo ./install.sh
-```
-
-- Check `fuser /dev/aries*` before any `rmmod`, `modprobe`, or DKMS reinstall; `install.sh` aborts if a client holds the device.
-- Never load both `aries_open` and the vendor `aries` module on the same PCI function simultaneously.
-- Pair with [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) (`aries-rt info && aries-rt selftest`) to verify ioctl and DMA paths after install.
 
 ## License
 

@@ -1,2 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
 # Mobilint ARIES / MLA100 character device permissions
 SUBSYSTEM=="aries", KERNEL=="aries[0-9]*", MODE="0660", GROUP="render"
