@@ -40,7 +40,14 @@ done
 show_status() {
     echo "kernel: $KERNEL"
     if command -v dkms >/dev/null 2>&1; then
-        dkms status -m "$PKG" 2>/dev/null || echo "dkms: not installed"
+        # dkms status -m exits 0 with no output when the module is not registered.
+        local entry
+        entry=$(dkms status -m "$PKG" 2>/dev/null || true)
+        if [[ -n $entry ]]; then
+            printf '%s\n' "$entry"
+        else
+            echo "dkms: $PKG not installed"
+        fi
     else
         echo "dkms: not found"
     fi

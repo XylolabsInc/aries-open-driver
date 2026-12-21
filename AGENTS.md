@@ -19,6 +19,9 @@ Guide for automated agents working in `aries-open-driver`.
 # Read-only status check (safe while jobs are running)
 ./install.sh --status
 
+# Check the DKMS line of install.sh --status with stub dkms commands (no root, no card)
+make test
+
 # Compile check against current kernel headers (does not reload the module)
 make KDIR="/lib/modules/$(uname -r)/build"
 
