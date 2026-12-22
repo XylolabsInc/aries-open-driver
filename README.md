@@ -40,11 +40,11 @@ mokutil --sb-state                                          # SecureBoot disable
 lspci -nn -d 209f:0000                                      # needs the device: one line per MLA100 card
 ```
 
-Install the `v0.1.1` release. Its DKMS package version is `1.15.0`, from
+Install the `v0.1.2` release. Its DKMS package version is `1.15.0`, from
 `dkms.conf`.
 
 ```sh
-git clone --branch v0.1.1 --depth 1 https://github.com/XylolabsInc/aries-open-driver.git
+git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/aries-open-driver.git
 cd aries-open-driver
 sudo fuser /dev/aries* 2>/dev/null   # no PIDs: no program holds a card
 sudo ./install.sh                    # DKMS build and install, udev rule, modprobe aries_open
