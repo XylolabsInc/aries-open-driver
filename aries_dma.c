@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Mobilint ARIES Open Linux PCIe Driver - PLDA SG-DMA & Polled Fast Path
+ * Mobilint ARIES Open Linux PCIe Driver - SG-DMA & Polled Fast Path
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-22.
  */
 
 #include <linux/delay.h>
@@ -120,7 +120,7 @@ static bool is_l2sram_overlap(u64 addr, u64 size)
 }
 
 /*
- * Stop a PLDA DMA channel and poll DREG_STATUS until quiescent is confirmed.
+ * Stop a DMA channel and poll DREG_STATUS until quiescent is confirmed.
  * Returns 0 only when the engine is provably stopped/completed.
  * When aborting an in-flight channel (was_running && aborting), require
  * ARIES_DMA_STATUS_STOPPED as proof that hardware halted the channel.

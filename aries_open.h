@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 Jiyong Youn (hletrd), Xylolabs Inc.
  * Portions derived from Mobilint aries-driver 1.15 (public package mobilint-aries-driver),
- * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-20.
+ * Copyright (c) 2019- Mobilint Inc., GPL kernel module. Modified by Jiyong Youn (hletrd), Xylolabs Inc., last on 2026-12-22.
  */
 
 #ifndef _ARIES_OPEN_H_
@@ -108,7 +108,7 @@
 #define ARIES_LOCAL_CORES_PER_CL   4
 #define ARIES_GLOBAL_CORE_HW_IDX   8
 
-/* PLDA bridge register indices (4-byte stride in BAR0) */
+/* PCIe bridge register indices (4-byte stride in BAR0) */
 enum aries_bridge_reg {
 	ARIES_BREG_BRIDGE_VER    = 0,
 	ARIES_BREG_IMASK_LOCAL   = 96,
@@ -165,7 +165,7 @@ enum aries_power_metric {
 	ARIES_PWR_MA = 2,
 };
 
-/* PLDA 32-byte scatter-gather descriptor */
+/* 32-byte scatter-gather descriptor */
 struct aries_dma_sg_desc {
 	__le32 status;
 	__le32 control;

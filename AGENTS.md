@@ -8,10 +8,10 @@ Guide for automated agents working in `aries-open-driver`.
 ## Repository map
 
 - `aries_main.c`, `aries_pci.c`, `aries_core.c`: module init, PCIe probe/remove, MSI/MSI-X, reset, and cluster/core dispatch.
-- `aries_dma.c`, `aries_mm.c`: PLDA SG-DMA, `FAST_ABI v1` polled DMA, per-FD NPU DDR allocator, and DMA quarantine.
+- `aries_dma.c`, `aries_mm.c`: SG-DMA, `FAST_ABI v1` polled DMA, per-FD NPU DDR allocator, and DMA quarantine.
 - `aries_cdev.c`, `aries_hwmon.c`, `uapi/`: `/dev/aries<N>` ioctl handlers, `hwmon` telemetry, and UAPI headers.
 - `install.sh`, `Makefile`, `dkms.conf`, `60-aries-open.rules`: DKMS packaging and udev permissions (`MODE="0660", GROUP="render"`).
-- `docs/`: [device-interface.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/device-interface.md), [memory-map-and-dma.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/memory-map-and-dma.md), [troubleshooting.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md).
+- `docs/`: [device-interface.md](docs/device-interface.md), [memory-map-and-dma.md](docs/memory-map-and-dma.md), [troubleshooting.md](docs/troubleshooting.md).
 
 ## Standard commands
 
