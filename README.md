@@ -28,9 +28,9 @@ Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder 
 
 ```text
 Set up https://github.com/XylolabsInc/aries-open-driver for me.
-1. Read its README.md and AGENTS.md, then follow "Quickstart (for agents)" in the README.
+1. Read its README.md and AGENTS.md on GitHub first; the quickstart clones the repository itself.
 2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the quickstart with the release it names: build the kernel module for my running kernel without loading it. Note: the module build needs kernel headers but no root and no card; if there are no headers, run the installer check the README gives instead.
+3. Follow "Quickstart (for agents)" in the README with the release it names: build the kernel module for my running kernel without loading it. Note: the module build needs kernel headers but no root and no card; if there are no headers, run the installer check the README gives instead.
 4. Run the smoke test. It should end with:
    1.15.0-open2
 5. Show me the real output, say whether it matches, and list what you installed and where.
@@ -42,7 +42,7 @@ Then ask for what you need, for example:
 - "Install the driver with DKMS and show me the output of ./install.sh --status."
 - "My MLA100 does not appear as /dev/aries0. Find out why and list the fixes before you change anything."
 
-Installing or removing the module needs root, and loading it touches the card. The prompt makes the agent ask before it does either. [AGENTS.md](AGENTS.md) has the build, test and safety rules for working on the code.
+Installing or removing the module needs root, and loading it touches the card. The prompt makes the agent ask before it does either. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](AGENTS.md) has the rules for working on the code.
 
 ## Quickstart (for agents)
 
