@@ -24,7 +24,7 @@ to load and run models. It is derived from Mobilint's GPL `aries-driver` 1.15.
 
 ## How to start with agents
 
-Start Claude Code, Codex, Gemini CLI or another coding agent in an empty folder and paste this:
+Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
 
 ```text
 Set up https://github.com/XylolabsInc/aries-open-driver for me.
