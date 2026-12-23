@@ -3,25 +3,31 @@
 
 # Set up aries-open-driver with a coding agent
 
-Start Claude Code, Codex, Antigravity or another coding agent in an empty folder and paste this:
-
-```text
-Set up https://github.com/XylolabsInc/aries-open-driver for me.
-1. Read its README.md, AGENTS.md and docs/agent-quickstart.md on GitHub first; the quickstart clones the repository itself.
-2. Run the prerequisite checks and tell me what is missing before you install anything.
-3. Follow the steps in docs/agent-quickstart.md with the release they name: build the kernel module for my running kernel without loading it. Note: the module build needs kernel headers but no root and no card; if there are no headers, run the installer check the README gives instead.
-4. Run the smoke test. It should end with:
-   1.15.0-open2
-5. Show me the real output, say whether it matches, and list what you installed and where.
-Ask me before you use sudo, install or load a driver, or open a card.
+```sh
+claude "Set up https://github.com/XylolabsInc/aries-open-driver by following its docs/agent-quickstart.md"
 ```
 
-Then ask for what you need, for example:
+Start it in an empty folder. Codex and other coding agents take the same text.
+
+## For the agent
+
+- Ask the user before you use sudo, install or load a driver, or open a card.
+- Read [README.md](../README.md) and [AGENTS.md](../AGENTS.md) first. The steps below clone the repository themselves; git may warn that the release tag "is not a commit", which is harmless.
+- Run the prerequisite checks. If something is missing, tell the user and ask before you install it. If not, carry on without asking. Skip everything marked "needs the device" unless the user wants to use a card.
+- Follow [Steps](#steps) with the release they name, as far as the smoke test. Build the module for the running kernel without loading it. That needs the kernel headers, but no root and no card. Without headers, run the installer check under the smoke test instead; it prints a usage line, not the version below. Stop there; the rest of the page is for later requests. The last output line should be:
+
+  ```text
+  1.15.0-open2
+  ```
+
+- Show the user the real output, say whether it matches, and list what you installed and where.
+
+## What to ask for next
 
 - "Install the driver with DKMS and show me the output of ./install.sh --status."
 - "My MLA100 does not appear as /dev/aries0. Find out why and list the fixes before you change anything."
 
-Installing or removing the module needs root, and loading it touches the card. The prompt makes the agent ask before it does either. While cloning a release, git may warn that the tag "is not a commit"; that is harmless. [AGENTS.md](../AGENTS.md) has the rules for working on the code.
+Installing or removing the module needs root, and loading it touches the card.
 
 ## Steps
 
@@ -29,6 +35,7 @@ Prerequisites; the comment after each command is the expected result. The
 build needs no card; `install.sh` needs root.
 
 ```sh
+git --version                                               # any git
 uname -sr                                                   # Linux 5.15 to 7.0
 test -d "/lib/modules/$(uname -r)/build" && echo headers-ok # headers-ok
 dkms --version                                              # dkms-<version>
@@ -41,15 +48,11 @@ mokutil --sb-state                                          # SecureBoot disable
 lspci -nn -d 209f:0000                                      # needs the device: one line per MLA100 card
 ```
 
-Install the `v0.1.2` release. Its DKMS package version is `1.15.0`, from
-`dkms.conf`.
+Clone the `v0.1.2` release:
 
 ```sh
 git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/aries-open-driver.git
 cd aries-open-driver
-sudo fuser /dev/aries* 2>/dev/null   # no PIDs: no program holds a card
-sudo ./install.sh                    # DKMS build and install, udev rule, modprobe aries_open
-sudo usermod -aG render "$USER"      # non-root access to /dev/aries*; log in again
 ```
 
 Smoke test, without root or a card (needs the headers; set `KDIR=` to build
@@ -63,7 +66,16 @@ Expected output: `1.15.0-open2`. On a host without headers,
 `bash -n install.sh && ./install.sh --help | head -n 1` checks the installer
 and prints `Usage: install.sh [--status | --uninstall] [--no-load] [--kernel RELEASE]`.
 
-Needs the device:
+Install it. This needs the device, root and the user's consent. The DKMS
+package version is `1.15.0`, from `dkms.conf`:
+
+```sh
+sudo fuser /dev/aries* 2>/dev/null   # no PIDs: no program holds a card
+sudo ./install.sh                    # DKMS build and install, udev rule, modprobe aries_open
+sudo usermod -aG render "$USER"      # non-root access to /dev/aries*; log in again
+```
+
+Then check it, which also needs the device:
 
 ```sh
 ./install.sh --status                                  # DKMS state, srcversion, /dev/aries* nodes, hwmon

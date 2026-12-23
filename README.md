@@ -22,26 +22,36 @@ card. It creates one `/dev/aries<N>` node per card, which
 [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) opens
 to load and run models. It is derived from Mobilint's GPL `aries-driver` 1.15.
 
-## Quickstart
-
-`aries_open` is a kernel module, so it has to be built for the kernel you run.
-DKMS builds it now and again after each kernel update.
+## Quickstart with agents
 
 ```sh
-git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/aries-open-driver.git
-cd aries-open-driver
+claude "Set up https://github.com/XylolabsInc/aries-open-driver by following its docs/agent-quickstart.md"
 ```
 
-1. Install your kernel's headers, `dkms`, `make` and a C compiler. The build needs them; it does not need the card.
-2. Unload Mobilint's `aries` module if it is loaded (`sudo modprobe -r aries`). Only one driver can bind the card.
-3. Run `sudo ./install.sh`. It registers the source with DKMS, builds and installs the module, adds the udev rule and loads `aries_open`.
-4. Add yourself to the `render` group and log in again, so you can open `/dev/aries0` without root.
-5. Check with `./install.sh --status`, then install aries-open-runtime and run `aries-rt info`.
+Codex and other coding agents take the same text.
 
-[docs/troubleshooting.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md) covers Secure Boot, IOMMU and
-recovery; [AGENTS.md](AGENTS.md) maps the source files.
+## Slowstart for humans
 
-[docs/agent-quickstart.md](docs/agent-quickstart.md) has a prompt for coding agents, the host checks and the common failures.
+You need an MLA100, Linux 5.15 to 7.0 and root. Stop every program that uses the card first. On Ubuntu or Debian:
+
+```sh
+sudo apt update && sudo apt install -y dkms git build-essential "linux-headers-$(uname -r)" kmod psmisc
+git clone --branch v0.1.2 --depth 1 https://github.com/XylolabsInc/aries-open-driver.git
+cd aries-open-driver
+if lsmod | grep -qw aries; then sudo modprobe -r aries; fi   # unloads Mobilint's own driver if it is loaded
+sudo ./install.sh
+sudo usermod -aG render "$USER"   # use the card without root; log out and in again
+./install.sh --status
+cat /sys/module/aries_open/version
+```
+
+`--status` lists the module and a `/dev/aries0` node, and the last command prints:
+
+```text
+1.15.0-open2
+```
+
+DKMS rebuilds the module after each kernel update. Next, install [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and run `aries-rt info`. If the module does not load, see [docs/troubleshooting.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md): it covers Secure Boot, IOMMU and recovery.
 
 ## Installer options
 
