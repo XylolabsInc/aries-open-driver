@@ -117,7 +117,7 @@ Under `/sys/module/aries_open/parameters/`:
 | `msi_vectors` | `32` | MSI/MSI-X vectors to request; `2` to `31` fall back to one. Set at load time. |
 | `max_dma_bytes` | `268435456` | Largest single DMA allocation or transfer, up to 1 GiB. Writable. |
 
-`60-aries-open.rules` gives the group `render` access. Whoever can open the node for writing controls the whole card, so use a group of its own on a shared host:
+`60-aries-open.rules` gives the group `render` access. Whoever can open the node, even only for reading, can read and write all of the card's memory, including the data of other programs. Give access only to people you trust, and use a group of its own on a shared host:
 
 ```udev
 SUBSYSTEM=="aries", KERNEL=="aries[0-9]*", MODE="0660", GROUP="aries"
