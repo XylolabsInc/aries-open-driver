@@ -51,6 +51,8 @@ cat /sys/module/aries_open/version
 1.15.0-open2
 ```
 
+Members of `render` can read and write all card memory, also that of other programs; see [who gets access](docs/device-interface.md#module-parameters-and-udev).
+
 DKMS rebuilds the module after each kernel update. Next, install [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and run `aries-rt info`. If the module does not load, see [docs/troubleshooting.md](docs/troubleshooting.md): it covers Secure Boot, IOMMU and recovery.
 
 ## Installer options

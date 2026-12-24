@@ -26,7 +26,7 @@ wait_done timeout seq=<S> (cl<C> hc<H>): toggle=0x... prev=0x... istatus=0x... i
 
 Try these in order.
 
-1. Close the program that holds the card. The driver then stops and resets its cores.
+1. Close the program that holds the card. The driver then stops and resets its cores. If `dmesg` says `still active after STOP; forcing soft-reset`, do step 2 at once and don't use results from after that line: the core may still write to card memory that the next program gets.
 2. If the next run times out too, unload the driver, reset the card and load the driver again:
 
    ```sh
@@ -39,7 +39,7 @@ Try these in order.
    sudo dmesg | grep -E "aries_open|aries0" | tail -n 15
    ```
 
-   The driver is loaded again only if the reset worked. If it failed, don't load the driver; go on with step 3.
+   Don't reset the card while the driver is loaded; it doesn't notice the reset. The driver is loaded again only if the reset worked. If it failed, don't load the driver; go on with step 3.
 
 3. Turn the host's power off and on if step 2 doesn't help. This is the only way out after `post-quarantine pci_reset_function_locked failed` or `skipping DMA graveyard drain without verified PCI function reset`; leave the driver unloaded until then.
 
@@ -62,6 +62,8 @@ Set the card's IOMMU group to the type `DMA` ([why](memory-map-and-dma.md#iommu)
 `ulimit -l` must cover the 64 MiB staging buffer and the model's I/O buffers. 256 MiB or more is a good value for large models.
 
 If `modprobe` says `Key was rejected by service`, Secure Boot is on: set `mok_signing_key` and `mok_certificate` in `/etc/dkms/framework.conf` and enroll the key with `mokutil --import`.
+
+Reload the driver after hibernation: v0.1.x has no code to restore the card then.
 
 Only one driver can use the card. Unload Mobilint's `aries` before you load `aries_open`, and the other way round.
 

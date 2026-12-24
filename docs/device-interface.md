@@ -12,6 +12,10 @@ Each card has one node, `/dev/aries<N>` (mode `0660`, group `render`).
 | `O_RDWR` | Run models. While such a file or a BAR mapping is open, the card's clocks stay on. |
 | `O_RDONLY \| O_SYNC` | Monitor. Telemetry, info and snapshot ioctls and 32-bit register reads work; everything else fails with `-ENOTTY` or `-EACCES`. |
 
+`O_SYNC` alone makes a file a monitor. A file opened with `O_RDONLY` but without `O_SYNC` can do everything that `O_RDWR` can, except `write` and writable mappings.
+
+In a monitor file, read only the registers from `0x0_1030_2000` to `0x0_1030_3000`. The other registers and the on-chip memory may have no clock while no program has the card open. Reading them then may hang the host, and the driver doesn't refuse it.
+
 Closing a file stops its cores and frees its locks, card memory and DMA buffers. After a DMA fault the driver keeps the memory until the card has been reset ([quarantine](memory-map-and-dma.md#dma-quarantine)).
 
 ## Standard ioctls
@@ -117,11 +121,13 @@ Under `/sys/module/aries_open/parameters/`:
 | `msi_vectors` | `32` | MSI/MSI-X vectors to request; `2` to `31` fall back to one. Set at load time. |
 | `max_dma_bytes` | `268435456` | Largest single DMA allocation or transfer, up to 1 GiB. Writable. |
 
-`60-aries-open.rules` gives the group `render` access. Whoever can open the node, even only for reading, can read and write all of the card's memory, including the data of other programs. Give access only to people you trust, and use a group of its own on a shared host:
+`60-aries-open.rules` gives the group `render` access. Whoever can open the node, even only for reading, can read and write all of the card's memory, including the data of other programs. With write access they can also change the card's registers, clock and voltage among them. Give access only to people you trust. On a shared host, use a group of its own (`sudo groupadd --system aries`). `install.sh` overwrites the rule in `/etc/udev/rules.d/`, so put yours in a file that sorts after it, such as `61-aries-local.rules`:
 
 ```udev
 SUBSYSTEM=="aries", KERNEL=="aries[0-9]*", MODE="0660", GROUP="aries"
 ```
+
+Then run `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=aries`.
 
 ## Trademarks
 

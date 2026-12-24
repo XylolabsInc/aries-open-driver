@@ -10,13 +10,14 @@ The card has the PCI ID `209f:0000`. The register names and addresses are define
 | BAR | Offset | Device address | Contents | `mmap` |
 | --- | --- | --- | --- | --- |
 | 0 | `0x0` | | Interrupt masks and four DMA channels | no |
-| 2 | `0x0F80_0000` | `0x0_1000_0000` to `0x0_1001_0000` | System registers, 32-bit access only | no |
 | 2 | `0x0FC1_0000` | `0x0_1030_0000` to `0x0_1031_0000` | Core and monitor registers | uncached |
 | 4 | `0x0` | `0x1_0000_0000` to `0x1_2000_0000` | On-chip memory | write-combined |
 
 A mapping needs `MAP_SHARED` and a file opened with `O_RDWR`. The driver removes it when the card goes away.
 
-DMA into `0x1_0900_0000` to `0x1_0A00_0000` and `0x1_1900_0000` to `0x1_1A00_0000` fails with `-EINVAL`.
+Don't read or write `0x0_1000_0000` to `0x0_1001_0000` through the device file: the driver passes these addresses on to the wrong place.
+
+DMA into `0x1_0900_0000` to `0x1_0A00_0000` and `0x1_1900_0000` to `0x1_1A00_0000` fails with `-EINVAL`, and so does DMA from there. The driver doesn't check other addresses, so use only on-chip memory and card memory.
 
 ## Registers the driver uses
 
