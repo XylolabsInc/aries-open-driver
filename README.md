@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--2.0--only-555555" alt="GPL-2.0-only license"></a>
   <img src="https://img.shields.io/badge/language-C-007ec6" alt="Language C">
   <a href="https://huggingface.co/collections/Xylolabs/mobilint-npu-6b21e5f45f42de7cebea5038"><img src="https://img.shields.io/badge/Hugging%20Face-collection-ffbf00" alt="Hugging Face collection"></a>
-  <a href="https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
+  <a href="docs/README.md"><img src="https://img.shields.io/badge/docs-read-007ec6" alt="Documentation"></a>
 </p>
 
 `aries_open` is a Linux PCIe driver for the Mobilint ARIES NPU on the MLA100
@@ -24,11 +24,11 @@ to load and run models. It is derived from Mobilint's GPL `aries-driver` 1.15.
 
 ## Quickstart with agents
 
-```sh
-claude "Set up https://github.com/XylolabsInc/aries-open-driver by following its docs/agent-quickstart.md"
-```
+Give your coding agent this prompt:
 
-Codex and other coding agents take the same text.
+```text
+Set up https://github.com/XylolabsInc/aries-open-driver by following its docs/agent-quickstart.md
+```
 
 ## Slowstart for humans
 
@@ -51,7 +51,7 @@ cat /sys/module/aries_open/version
 1.15.0-open2
 ```
 
-DKMS rebuilds the module after each kernel update. Next, install [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and run `aries-rt info`. If the module does not load, see [docs/troubleshooting.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md): it covers Secure Boot, IOMMU and recovery.
+DKMS rebuilds the module after each kernel update. Next, install [aries-open-runtime](https://github.com/XylolabsInc/aries-open-runtime) and run `aries-rt info`. If the module does not load, see [docs/troubleshooting.md](docs/troubleshooting.md): it covers Secure Boot, IOMMU and recovery.
 
 ## Installer options
 
@@ -72,11 +72,11 @@ DKMS rebuilds the module after each kernel update. Next, install [aries-open-run
 
 ## Documentation
 
-- [docs/device-interface.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/device-interface.md): ioctls, sysfs
+- [docs/device-interface.md](docs/device-interface.md): ioctls, sysfs
   attributes, `hwmon` channels and udev.
-- [docs/memory-map-and-dma.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/memory-map-and-dma.md): BAR windows, DDR
+- [docs/memory-map-and-dma.md](docs/memory-map-and-dma.md): BAR windows, DDR
   banks and the DMA engine.
-- [docs/troubleshooting.md](https://github.com/XylolabsInc/aries-open-driver/blob/main/docs/troubleshooting.md): core hangs, PCI reset
+- [docs/troubleshooting.md](docs/troubleshooting.md): core hangs, PCI reset
   and error codes.
 - [aries-open-suite](https://github.com/XylolabsInc/aries-open-suite): the
   driver, runtime and compiler together, with measured results.
